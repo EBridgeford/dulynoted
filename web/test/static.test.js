@@ -16,59 +16,26 @@ describe("no markup injection in the page's scripts", () => {
   });
 
   for (const name of SCRIPTS) {
-    test(`${name} builds DOM nodes instead`, () => {
+    test(`${name} builds DOM nodes`, () => {
       const source = read(name);
       for (const word of banned) expect(source.includes(word)).toBe(false);
     });
   }
 });
 
-describe("index.html", () => {
-  const html = read("index.html");
+describe("app.js clones the page's templates instead of writing markup", () => {
+  const source = read("app.js");
 
-  test("has no inline script body", () => {
-    const tags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
-    expect(tags.length).toBe(1);
-    for (const [, attrs, body] of tags) {
-      expect(/\bsrc\s*=/.test(attrs)).toBe(true);
-      expect(body.trim()).toBe("");
-    }
-    expect(/type\s*=\s*"module"/.test(html)).toBe(true);
-    expect(/src\s*=\s*"\/app\.js"/.test(html)).toBe(true);
+  test("never creates an element", () => {
+    expect(source.includes("createElement(")).toBe(false);
+    expect(source.includes("createElementNS(")).toBe(false);
+    expect(source.includes("cloneNode(true)")).toBe(true);
   });
 
-  test("has no style attribute or style element", () => {
-    expect(/\sstyle\s*=/i.test(html)).toBe(false);
-    expect(/<style\b/i.test(html)).toBe(false);
-  });
-
-  test("has no on* handler attribute", () => {
-    expect(/\son[a-z]+\s*=/i.test(html)).toBe(false);
-  });
-
-  test("carries the head the contract asks for", () => {
-    expect(html).toContain('charset="utf-8"');
-    expect(html).toContain("viewport-fit=cover");
-    expect(html).not.toContain("user-scalable=no");
-    expect(html).not.toContain("maximum-scale");
-    expect(html).toContain("<title>dulynoted</title>");
-    expect(html).toContain('name="theme-color"');
-    expect(html).toContain('name="apple-mobile-web-app-capable" content="yes"');
-    expect(html).toContain('name="apple-mobile-web-app-title"');
-    expect(html).toContain('name="apple-mobile-web-app-status-bar-style" content="default"');
-    expect(html).toContain('rel="manifest"');
-    expect(html).toContain('rel="apple-touch-icon" href="/icon-180.png"');
-    expect(html).toContain('rel="icon" href="/icon.svg"');
-    expect(html).toContain('name="robots" content="noindex"');
-    expect(html).toContain('href="/style.css"');
-    expect(html).toContain('placeholder="New note - type or dictate"');
-  });
-
-  test("has the pair panel's sentence", () => {
-    expect(html).toContain("On the computer run:");
-    expect(html).toContain("dulynoted pair &lt;name&gt;");
-    expect(html).toContain('autocapitalize="characters"');
-    expect(html).toContain('autocomplete="off"');
+  test("carries no HTML tag literals", () => {
+    // Comments are prose; every line of code is what must stay free of markup.
+    const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+    expect(/<[a-z]+[ >]/i.test(code)).toBe(false);
   });
 });
 
@@ -98,14 +65,15 @@ describe("sw.js", () => {
     expect(sw).toContain('request.method !== "GET"');
   });
 
-  test("precaches files that exist", () => {
+  test("precaches the shell", () => {
     const list = sw.match(/const SHELL = \[([\s\S]*?)\];/);
     expect(list).not.toBeNull();
     const paths = [...list[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]);
     expect(paths).toContain("/");
     for (const path of paths) {
-      const file = path === "/" ? "index.html" : path.slice(1);
-      expect(existsSync(join(WEB, file))).toBe(true);
+      // "/" is rendered by the Rust page, not a file in this directory.
+      if (path === "/") continue;
+      expect(existsSync(join(WEB, path.slice(1)))).toBe(true);
     }
   });
 });

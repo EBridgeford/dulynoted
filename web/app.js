@@ -1,9 +1,9 @@
 /**
  * The glue: IndexedDB, fetch, DOM and timers around core.js.
  *
- * Everything the page shows comes from the state core.js returns, and every element is built with
- * createElement/textContent: the server sends a strict CSP (no inline script or style) and markup
- * parsing is never needed.
+ * All markup is in the document the server renders in Rust: this file clones the templates it
+ * finds by id, fills them with textContent and toggles properties. It never builds structure,
+ * because the strict CSP has no room for it and the page's shape lives in one place only.
  */
 import { applyFailure, applyLocal, applyResponse, emptyState, nextRequest, visible } from "./core.js";
 
@@ -25,6 +25,27 @@ const listEl = document.getElementById("notes");
 const pairEl = document.getElementById("pair");
 const pairCodeEl = document.getElementById("pair-code");
 const unpairEl = document.getElementById("unpair");
+const rowTemplate = document.getElementById("note");
+const editorTemplate = document.getElementById("editor");
+const confirmTemplate = document.getElementById("confirm");
+
+// The sentences live in the document, keyed by the state they describe.
+const statusTemplates = new Map();
+for (const node of document.querySelectorAll("template[data-status]")) {
+  statusTemplates.set(node.getAttribute("data-status"), node);
+}
+const noticeTemplates = new Map();
+for (const node of document.querySelectorAll("template[data-notice]")) {
+  noticeTemplates.set(node.getAttribute("data-notice"), node);
+}
+
+// core.js reports these codes; each one has a sentence in the document.
+const NOTICE_FOR_ERROR = {
+  "empty note": "empty",
+  "note too long": "too-long",
+  "no such note": "no-such",
+  "duplicate id": "duplicate",
+};
 
 let state = emptyState();
 let draft = "";
@@ -36,7 +57,9 @@ let busy = false;
 let again = false;
 let offline = false;
 let needsPair = false;
-let notice = "";
+// A key into the notice templates, or null for no notice.
+let notice = null;
+let pairedAs = "";
 let db = null;
 let storageBroken = false;
 let saveTimer = null;
@@ -225,7 +248,7 @@ async function syncNow() {
           save();
         } else if (result.status === 400 || result.status === 413) {
           state = applyFailure(state, request.sent, "rejected").state;
-          notice = "The server refused a note, so it was dropped.";
+          notice = "rejected";
           save();
         } else {
           offline = true;
@@ -250,29 +273,18 @@ async function syncNow() {
 
 /* ---------- actions ---------- */
 
-function describe(error) {
-  switch (error) {
-    case "empty note":
-      return "A note needs some text.";
-    case "note too long":
-      return "That note is too long (65536 bytes at most).";
-    case "no such note":
-      return "That note is gone.";
-    case "duplicate id":
-      return "That note already exists.";
-    default:
-      return "That did not work.";
-  }
+function noticeFor(error) {
+  return NOTICE_FOR_ERROR[error] ?? "generic";
 }
 
 function commit(result) {
   if (result.error) {
-    notice = describe(result.error);
+    notice = noticeFor(result.error);
     render();
     return false;
   }
   state = result.state;
-  notice = "";
+  notice = null;
   save();
   scheduleSync();
   render();
@@ -293,178 +305,156 @@ function removeNote(id) {
 
 /* ---------- rendering ---------- */
 
-function statusText() {
-  if (!state.device) return "Not paired";
-  if (offline) return `Offline - ${state.queue.length} waiting`;
-  if (state.queue.length > 0) return `${state.queue.length} waiting to send`;
-  return "Synced";
+/** Clone one template into `target`, filling its data- slots with text. */
+function paint(target, template, fields) {
+  const fragment = template.content.cloneNode(true);
+  for (const [name, value] of Object.entries(fields)) {
+    const slot = fragment.querySelector(`[data-${name}]`);
+    if (slot) slot.textContent = value;
+  }
+  target.replaceChildren(fragment);
 }
 
-function metaLine(note) {
-  const meta = document.createElement("p");
-  meta.className = "note-meta";
-  if (note.handled && note.handledOutcome) {
-    const outcome = document.createElement("span");
-    outcome.className = "handled-outcome";
-    outcome.textContent = note.handledOutcome;
-    meta.append(outcome);
-  } else if (note.handled) {
-    const done = document.createElement("span");
-    done.textContent = "Done";
-    meta.append(done);
-  }
-  if (note.pending) {
-    const pending = document.createElement("span");
-    pending.textContent = "not sent yet";
-    meta.append(pending);
-  }
-  return meta;
+function paintStatus(kind, count) {
+  const template = statusTemplates.get(kind);
+  if (!template) return;
+  paint(statusEl, template, count === undefined ? {} : { count: String(count) });
 }
 
-function buildView(entry, note) {
-  const li = entry.li;
-  li.replaceChildren();
-  const text = document.createElement("button");
-  text.type = "button";
-  text.className = "note-text";
+function paintNotice(kind) {
+  const template = noticeTemplates.get(kind);
+  if (!template) return;
+  paint(noticeEl, template, kind === "paired" ? { device: pairedAs } : {});
+}
+
+function renderStatus() {
+  if (!state.device) paintStatus("unpaired");
+  else if (offline) paintStatus("offline", state.queue.length);
+  else if (state.queue.length > 0) paintStatus("waiting", state.queue.length);
+  else paintStatus("synced");
+  statusEl.classList.toggle("offline", offline && Boolean(state.device));
+}
+
+function buildView(note) {
+  const node = rowTemplate.content.firstElementChild.cloneNode(true);
+  const text = node.querySelector("[data-text]");
   text.textContent = note.text;
   text.addEventListener("click", () => {
     editingId = note.id;
     confirmingId = null;
     render();
   });
-  const actions = document.createElement("div");
-  actions.className = "note-actions";
-  const toggle = document.createElement("button");
-  toggle.type = "button";
-  toggle.textContent = note.handled ? "Reopen" : "Done";
-  toggle.addEventListener("click", () => toggleHandled(note.id));
-  actions.append(toggle);
-  const meta = metaLine(note);
-  li.append(text);
-  if (meta.childElementCount > 0) li.append(meta);
-  li.append(actions);
+  const meta = node.querySelector("[data-meta]");
+  const outcome = node.querySelector("[data-outcome]");
+  const done = node.querySelector("[data-done]");
+  const pending = node.querySelector("[data-pending]");
+  let shown = false;
+  if (note.handled && note.handledOutcome) {
+    outcome.textContent = note.handledOutcome;
+    outcome.hidden = false;
+    shown = true;
+  } else if (note.handled) {
+    done.hidden = false;
+    shown = true;
+  }
+  if (note.pending) {
+    pending.hidden = false;
+    shown = true;
+  }
+  meta.hidden = !shown;
+  node.querySelector("[data-open]").hidden = Boolean(note.handled);
+  node.querySelector("[data-handled]").hidden = !note.handled;
+  node.querySelector("[data-toggle]").addEventListener("click", () => toggleHandled(note.id));
+  return node;
 }
 
-function buildEditor(entry, note) {
-  const li = entry.li;
-  li.replaceChildren();
-  const box = document.createElement("div");
-  box.className = "editor";
-  const area = document.createElement("textarea");
-  area.rows = 4;
+function buildEditor(note) {
+  const node = editorTemplate.content.firstElementChild.cloneNode(true);
+  const area = node.querySelector("[data-textarea]");
   area.value = note.text;
-  area.autocomplete = "off";
-  area.spellcheck = true;
-  const actions = document.createElement("div");
-  actions.className = "note-actions";
-  const save = document.createElement("button");
-  save.type = "button";
-  save.className = "primary";
-  save.textContent = "Save";
-  save.addEventListener("click", () => {
+  node.querySelector("[data-save]").addEventListener("click", () => {
     const result = applyLocal(state, { type: "edit", id: note.id, text: area.value }, { nowMs: Date.now(), inflight });
     if (result.error) {
-      notice = describe(result.error);
+      notice = noticeFor(result.error);
       render();
       return;
     }
     editingId = null;
     commit(result);
   });
-  const cancel = document.createElement("button");
-  cancel.type = "button";
-  cancel.textContent = "Cancel";
-  cancel.addEventListener("click", () => {
+  node.querySelector("[data-cancel]").addEventListener("click", () => {
     editingId = null;
     render();
   });
-  const remove = document.createElement("button");
-  remove.type = "button";
-  remove.textContent = "Delete";
-  remove.addEventListener("click", () => {
+  node.querySelector("[data-remove]").addEventListener("click", () => {
     editingId = null;
     confirmingId = note.id;
     render();
   });
-  actions.append(save, cancel, remove);
-  box.append(area, actions);
-  li.append(box);
+  return node;
 }
 
-function buildConfirm(entry, note) {
-  const li = entry.li;
-  li.replaceChildren();
-  const text = document.createElement("p");
-  text.className = "note-text";
-  text.textContent = `Really delete?`;
-  const actions = document.createElement("div");
-  actions.className = "note-actions";
-  const yes = document.createElement("button");
-  yes.type = "button";
-  yes.className = "danger";
-  yes.textContent = "Delete";
-  yes.addEventListener("click", () => removeNote(note.id));
-  const no = document.createElement("button");
-  no.type = "button";
-  no.textContent = "Keep";
-  no.addEventListener("click", () => {
+function buildConfirm(note) {
+  const node = confirmTemplate.content.firstElementChild.cloneNode(true);
+  node.querySelector("[data-yes]").addEventListener("click", () => removeNote(note.id));
+  node.querySelector("[data-no]").addEventListener("click", () => {
     confirmingId = null;
     render();
   });
-  actions.append(yes, no);
-  li.append(text, actions);
+  return node;
 }
 
 function renderNotes() {
-  const shown = visible(state, filter);
+  const order = [];
   const seen = new Set();
-  let at = listEl.firstChild;
-  for (const note of shown) {
+  for (const note of visible(state, filter)) {
     seen.add(note.id);
-    let entry = rendered.get(note.id);
-    if (!entry) {
-      const li = document.createElement("li");
-      entry = { li, key: null };
-      rendered.set(note.id, entry);
-    }
     const mode = editingId === note.id ? "edit" : confirmingId === note.id ? "confirm" : "view";
     const key =
       mode === "view"
         ? `view\u0000${note.text}\u0000${note.handled}\u0000${note.handledOutcome ?? ""}\u0000${note.pending}`
         : mode;
-    if (entry.key !== key) {
-      entry.li.className = note.handled ? "note handled" : "note";
-      if (mode === "edit") buildEditor(entry, note);
-      else if (mode === "confirm") buildConfirm(entry, note);
-      else buildView(entry, note);
-      entry.key = key;
+    let entry = rendered.get(note.id);
+    if (!entry || entry.key !== key) {
+      const node = mode === "edit" ? buildEditor(note) : mode === "confirm" ? buildConfirm(note) : buildView(note);
+      node.className = note.handled ? "note handled" : "note";
+      if (entry) entry.node.replaceWith(node);
+      entry = { node, key };
+      rendered.set(note.id, entry);
     }
-    if (at === entry.li) at = at.nextSibling;
-    else listEl.insertBefore(entry.li, at ?? null);
+    order.push(entry.node);
   }
   for (const [id, entry] of rendered) {
     if (seen.has(id)) continue;
-    entry.li.remove();
+    entry.node.remove();
     rendered.delete(id);
+  }
+  // Put the rows in the list's order without moving the ones already in place, so a focused
+  // editor keeps its caret.
+  let cursor = listEl.firstElementChild;
+  for (const node of order) {
+    if (node === cursor) {
+      cursor = cursor.nextElementSibling;
+      continue;
+    }
+    listEl.insertBefore(node, cursor ?? null);
   }
 }
 
 /** The one line under the list: the pairing answer, or why notes are not being saved. */
 function shownNotice() {
-  if (notice !== "") return notice;
-  if (storageBroken) return "Storage is unavailable - notes stay in this tab only.";
-  return "";
+  if (notice !== null) return notice;
+  if (storageBroken) return "storage";
+  return null;
 }
 
 function render() {
-  statusEl.textContent = statusText();
-  statusEl.classList.toggle("offline", offline && Boolean(state.device));
+  renderStatus();
   renderNotes();
   pairEl.hidden = !needsPair;
   const line = shownNotice();
-  noticeEl.hidden = line === "";
-  noticeEl.textContent = line;
+  noticeEl.hidden = line === null;
+  if (line !== null) paintNotice(line);
   filterOpenEl.setAttribute("aria-pressed", filter === "open" ? "true" : "false");
   filterAllEl.setAttribute("aria-pressed", filter === "all" ? "true" : "false");
 }
@@ -476,7 +466,7 @@ function bindEvents() {
     event.preventDefault();
     const result = applyLocal(state, { type: "add", text: draftEl.value }, { id: newId(), nowMs: Date.now(), inflight });
     if (result.error) {
-      notice = describe(result.error);
+      notice = noticeFor(result.error);
       render();
       return;
     }
@@ -535,11 +525,12 @@ async function pairWithCode(raw) {
   if (result.kind === "ok") {
     needsPair = false;
     pairCodeEl.value = "";
-    notice = `Paired as ${result.body.device}. On iPhone: Share, then Add to Home Screen. The app opens already paired.`;
+    pairedAs = result.body.device;
+    notice = "paired";
     render();
     syncNow();
   } else {
-    notice = "That code did not work. Run dulynoted pair <name> on the computer and type the new code.";
+    notice = "pair-failed";
     render();
   }
 }
@@ -568,7 +559,8 @@ async function unpair() {
   needsPair = true;
   editingId = null;
   confirmingId = null;
-  notice = "";
+  notice = null;
+  pairedAs = "";
   draftEl.value = "";
   clearRecord();
   rendered.clear();
