@@ -79,12 +79,14 @@ answer `-32602` if something asks for them anyway.
 
 Unattended runs cannot ask for permission: a request that would prompt is refused
 (`Permission/Unattended`), and `ask` is what an unmatched rule does. So the OpenCode permission
-block must name this server's tools. In `~/eric-nixos/modules/home.nix` the `permissions` list is
-a list of `{ action; resource; effect; }` entries and the last match wins; add, for the
-`opencode.json` that file generates:
+block must name this server's tools. In [eric-nixos](https://github.com/EBridgeford/eric-nixos)
+the `opencode.json` that home-manager generates is assembled from `opencode.settings`, and the
+module that packages an MCP server adds its own entries — `modules/crypt.nix` is the working
+example. The dulynoted entries belong in `modules/dulynoted.nix`, the file that registers the
+server, appended so they come after any earlier match:
 
 ```nix
-permissions = (base.permissions or [ ]) ++ [
+opencode.settings.permissions = lib.mkAfter [
   { action = "dulynoted_notes_list";         resource = "*"; effect = "allow"; }
   { action = "dulynoted_notes_get";          resource = "*"; effect = "allow"; }
   { action = "dulynoted_notes_changes";      resource = "*"; effect = "allow"; }
@@ -98,8 +100,8 @@ permissions = (base.permissions or [ ]) ++ [
 ```
 
 The `dulynoted_` prefix is the MCP server's name in `mcp.servers` followed by the tool name, the
-same shape the Crypt entry in that file uses (`crypt_<tool>`). This block has **not** been applied
-or tested; the naming follows the one working example on this machine.
+same shape `modules/crypt.nix` uses (`crypt_<tool>`). This block has **not** been applied or
+tested; the naming follows the one working example in that repo.
 
 ## Prompt injection
 

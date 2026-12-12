@@ -59,7 +59,7 @@ through the machine's build lane: the gate scripts wrap their `cargo` and `nix` 
 
 ## Try it on loopback
 
-From a fresh shell in the repo (`~/projects/dulynoted` on `amd`):
+From a fresh shell in a clone of the repository (`git clone https://github.com/EBridgeford/dulynoted`):
 
 ```sh
 cargo build --locked --workspace

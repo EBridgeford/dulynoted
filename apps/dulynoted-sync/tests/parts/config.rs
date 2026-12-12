@@ -3,6 +3,14 @@
 use dulynoted_sync::config::{self, Command, Discovery, Parsed};
 use dulynoted_sync::{ALPN, default_db_path};
 
+/// A stable endpoint id from a seed: 64 hex characters, a valid public key, and obviously
+/// not any machine's own.
+fn peer_id(seed: u8) -> String {
+    iroh::SecretKey::from_bytes(&[seed; 32])
+        .public()
+        .to_string()
+}
+
 fn run(args: &[&str]) -> config::Config {
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     match config::parse(args) {
@@ -33,7 +41,7 @@ fn the_defaults_are_the_contract() {
 
 #[test]
 fn every_flag_is_read() {
-    let id = "0ce78a0d0b594a8e5877bdb6e4458096193c5aeb1635234ffc93609875c980ac";
+    let id = peer_id(1);
     let spec = format!("{id}@192.168.1.5:47810");
     let bare = id.to_string();
     let config = run(&[
@@ -70,8 +78,8 @@ fn every_flag_is_read() {
 
 #[test]
 fn a_peer_without_an_address_needs_discovery() {
-    let id = "7697d49ce7bfd1b75daeceba658795e53d2507f4c4ff411ac625618a8fddc5a3";
-    let config = run(&["run", "--peer", id]);
+    let id = peer_id(2);
+    let config = run(&["run", "--peer", &id]);
     let peer = &config.peers[0];
     assert!(peer.dialable(Discovery::Local), "mDNS finds it on the LAN");
     assert!(!peer.dialable(Discovery::Off), "off needs @host:port");
@@ -104,7 +112,7 @@ fn usage_errors_explain_themselves() {
     assert!(error(&["run", "--peer"]).contains("needs a value"));
     assert!(error(&["run", "--peer", "not-an-id"]).contains("not an endpoint id"));
     assert!(error(&["run", "--peer", "not-an-id@1.2.3.4:5"]).contains("not an endpoint id"));
-    let id = "7697d49ce7bfd1b75daeceba658795e53d2507f4c4ff411ac625618a8fddc5a3";
+    let id = peer_id(2);
     assert!(error(&["run", "--peer", &format!("{id}@")]).contains("empty address"));
     assert!(error(&["run", "--discovery", "n0"]).contains("unknown --discovery"));
     assert!(error(&["run", "--bind", "nonsense"]).contains("invalid --bind"));

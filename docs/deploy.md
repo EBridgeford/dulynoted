@@ -3,7 +3,8 @@
 Every command below was run on `amd` from a fresh shell in the repo unless it is in a block titled
 **You run this**. Those blocks need the machine owner: they rebuild the system, create the public
 tunnel, touch a phone, register an MCP server or create an automation, and no agent may run them.
-They are marked with what they do; they were **not** run while writing this page.
+They are marked with what they do; they were **not** run while writing this page. (The `git clone`
+line in step 1 only says where the repository is; it is not one of the commands that was re-run.)
 
 ## 0. What you end up with
 
@@ -35,7 +36,8 @@ packages to this flake's build.
 ## 1. Build and test from the repo
 
 ```sh
-cd ~/projects/dulynoted
+git clone https://github.com/EBridgeford/dulynoted
+cd dulynoted
 scripts/gate.sh --quick    # fmt, clippy, test, web
 scripts/e2e.sh             # the real binaries over loopback
 scripts/browser-e2e.sh     # the real page in headless chromium
@@ -71,45 +73,47 @@ invisible to `nix build` and the resulting binary is quietly older than the tree
 
 ## 2. Add to the NixOS config
 
-**You run this.** Three edits in `~/eric-nixos`, then one rebuild. The repo is flake-parts plus
-`import-tree`: `flake.nix` declares the inputs, every `.nix` file under `modules/` is a flake-parts
-module, `modules/flake.nix` turns `config.configurations.nixos.<name>` into
-`flake.nixosConfigurations.<name>`, and `modules/hosts/amd/default.nix` is where the `amd` host
-configuration lives.
+**You run this.** The integration is one flake input and one file in the owner's config,
+[eric-nixos](https://github.com/EBridgeford/eric-nixos), then one rebuild. That repo is flake-parts
+plus `import-tree`: `flake.nix` declares the inputs, every `.nix` file under `modules/` is a
+flake-parts module, and `modules/flake.nix` turns `config.configurations.nixos.<name>` into
+`flake.nixosConfigurations.<name>`.
 
-1. `flake.nix`, after the `nix-index-database` input:
+1. In `flake.nix`, after the `nix-index-database` input:
 
    ```nix
-   inputs.dulynoted.url = "git+file:///home/eric/projects/dulynoted";
+   inputs.dulynoted.url = "github:EBridgeford/dulynoted";
    inputs.dulynoted.inputs.nixpkgs.follows = "nixpkgs";
    ```
 
-   The repo has no remote, so `git+file://` is the whole story; `follows` keeps one nixpkgs.
+   `follows` keeps one nixpkgs. The input tracks the repository's default branch; step 9 moves it.
 
-2. `modules/hosts/amd/default.nix` — give the file `inputs`, import the module and set the options.
-   The file currently starts with `{ config, ... }:` and its `imports` list holds one entry:
+2. `modules/dulynoted.nix` — one flake-parts module is the whole deployment: it imports
+   `inputs.dulynoted.nixosModules.default` into the `amd` configuration, sets
+   `services.dulynoted`, and registers the MCP server for OpenCode through home-manager (step 7).
+   The NixOS half is this:
 
    ```nix
-   { config, inputs, ... }:
+   { inputs, ... }:
    {
      configurations.nixos.amd =
-       { pkgs, ... }:
+       { ... }:
        {
-         imports = [
-           config.flake.modules.nixos.workstation
-           inputs.dulynoted.nixosModules.default
-         ];
+         imports = [ inputs.dulynoted.nixosModules.default ];
 
          services.dulynoted = {
            enable = true;
-           user = "eric";          # the login user: the service, the sync daemon, the
+           user = "…";             # the login user: the service, the sync daemon, the
            tunnel.enable = true;   # `dulynoted mcp` OpenCode starts and your shell share one uid
+           sync = {
+             enable = true;
+             peers = [ ];          # each other machine's endpoint id, added in this file (step 8)
+             openFirewall = false; # nothing to let in until a peer is listed
+           };
          };
        };
    }
    ```
-
-   Keep the rest of that attribute set (kernel, amdgpu, `system.stateVersion`) as it is.
 
 3. Rebuild from a shell in `~/eric-nixos`:
 
@@ -134,8 +138,31 @@ The options you are most likely to touch (all in `nix/module.nix`):
 
 **How far this was verified.** `scripts/nix-check.sh` evaluates the module (both files, six
 variants including three that must fail their assertions) in minimal NixOS systems and builds both
-packages from the flake — `NIX_CHECK: PASS` above. The edits in `~/eric-nixos` were **not**
-evaluated: that repo belongs to the machine owner, and no agent may change or rebuild it.
+packages from the flake — `NIX_CHECK: PASS` above. Nothing past that was observed: no unit has
+been started under real systemd, no tunnel has been provisioned, no phone has been paired and no
+OpenCode client has connected to the MCP server.
+
+### Any other NixOS flake
+
+Two lines in the flake and three in a module; nothing else is needed:
+
+```nix
+inputs.dulynoted.url = "github:EBridgeford/dulynoted";
+inputs.dulynoted.inputs.nixpkgs.follows = "nixpkgs";
+```
+
+```nix
+{ inputs, ... }:
+{
+  imports = [ inputs.dulynoted.nixosModules.default ];
+
+  services.dulynoted = {
+    enable = true;
+    user = "alice";          # the uid that owns the database
+    tunnel.enable = true;    # publish the loopback API through the tunnel unit
+  };
+}
+```
 
 ## 3. Check the service locally
 
@@ -276,10 +303,10 @@ does not lock you out of the machine — the CLI and `dulynoted mcp` do not use 
 
   ```sh
   nix shell nixpkgs#sqlite -c sqlite3 /var/lib/dulynoted/notes.db \
-      ".backup '/home/eric/notes-$(date +%F).db'"
+      ".backup '$HOME/notes-$(date +%F).db'"
   # or, into a fresh file with no free pages:
   nix shell nixpkgs#sqlite -c sqlite3 /var/lib/dulynoted/notes.db \
-      "VACUUM INTO '/home/eric/notes-$(date +%F).db'"
+      "VACUUM INTO '$HOME/notes-$(date +%F).db'"
   ```
 
   Both were run here against a database with a WAL beside it, and the copy opens with the same
@@ -289,47 +316,43 @@ does not lock you out of the machine — the CLI and `dulynoted mcp` do not use 
 
 ## 7. MCP for OpenCode
 
-**You run this.** OpenCode's config on this machine is generated by home-manager, so the server is
-registered in `~/eric-nixos/modules/home.nix`, not with `opencode mcp add`.
-
-The file builds `~/.config/opencode/opencode.json` by folding over a list that already contains
-`mcp.servers.browse` (and Crypt); add one more element to that list, next to `browse`:
+**You run this.** OpenCode's config on this machine is generated by home-manager, and
+`modules/dulynoted.nix` in [eric-nixos](https://github.com/EBridgeford/eric-nixos) adds the server
+to it through `opencode.settings`, next to `browse`, `crypt` and `whatsup` — not with
+`opencode mcp add`:
 
 ```nix
-{
-  mcp.servers.dulynoted = {
-    type = "local";
-    command = [
-      "/nix/store/<hash>-dulynoted-0.1.0/bin/dulynoted"   # this flake's package
-      "--db" "/var/lib/dulynoted/notes.db"                # explicit; see below
-      "mcp"                                               # triage is the default
-    ];
-    cwd = config.home.homeDirectory;
-    pool = true;
-  };
-}
+opencode.settings.mcp.servers.dulynoted = {
+  type = "local";
+  command = [
+    (lib.getExe inputs.dulynoted.packages.${pkgs.stdenv.hostPlatform.system}.dulynoted)
+    "--db" "/var/lib/dulynoted/notes.db"   # the file the units and the shell open
+    "mcp"                                  # triage is the default
+  ];
+  cwd = config.home.homeDirectory;
+  pool = true;
+};
 ```
 
-The store path comes from `nix build .#dulynoted --print-out-paths` in this repo, or from
-`lib.getExe` on the flake's package output. `mcp` alone is the `triage` level: `notes_list`,
-`notes_get`, `notes_changes`, `notes_stats`, `notes_mark_handled`, `notes_unhandle`. That is
-what an unattended agent should get, and the six tools are all [automation.md](automation.md) uses.
+`lib.getExe` names the package this flake builds for the host, so there is no store path to paste.
+`mcp` alone is the `triage` level: `notes_list`, `notes_get`, `notes_changes`, `notes_stats`,
+`notes_mark_handled`, `notes_unhandle`. That is what an unattended agent should get, and the six
+tools are all [automation.md](automation.md) uses.
 
 An interactive session that should also write passes `--tools all`, which adds `notes_add`,
 `notes_edit` and `notes_delete`:
 
 ```nix
-      "mcp" "--tools" "all"
+    "mcp" "--tools" "all"                 # in place of "mcp"
 ```
 
 If you register `all` for an automation, deny the three write tools in the OpenCode permission
 rules so an injected note cannot use them; [automation.md](automation.md) has the block that
 denies `dulynoted_notes_add`, `dulynoted_notes_edit` and `dulynoted_notes_delete`.
 
-The `--db` flag is passed explicitly on purpose: the module sets
-`environment.variables.DULYNOTED_DB`, which is a system-environment variable, and whether a
-`systemd --user` service started by home-manager inherits it was **not verified** here — the
-explicit flag cannot be wrong twice.
+`--db` is named in the command: it opens the same file as the units and the shell, whatever
+environment an MCP client starts it in. `services.dulynoted` also exports `DULYNOTED_DB` into
+the system environment, which is what a shell inherits.
 
 Then rebuild and check:
 
@@ -338,16 +361,16 @@ nh os switch
 opencode mcp list          # expect a connected dulynoted entry
 ```
 
-**Not done here:** nothing was registered, no rebuild was run, and no OpenCode client was connected
-to this server. That `opencode mcp list` shows it as connected is the expected end state, not an
-observed one. The wire, the tool list and the revision are covered by
-`apps/dulynoted/tests/mcp_*.rs`.
+**Not done here:** no OpenCode client was ever connected to this server, so that
+`opencode mcp list` shows it as connected is the expected end state, not an observed one. The
+wire, the tool list and the revision are covered by `apps/dulynoted/tests/mcp_*.rs`.
 
 ## 8. Other machines (replication)
 
 **You run this** on `amd` to turn replication on, and on the other machine to join.
 
-On `amd`, in `~/eric-nixos/modules/hosts/amd/default.nix`:
+On `amd`, in `modules/dulynoted.nix` of
+[eric-nixos](https://github.com/EBridgeford/eric-nixos), next to the options from step 2:
 
 ```nix
 services.dulynoted.sync = {
@@ -400,11 +423,13 @@ but which was never run on that machine.
 ## 9. Updating
 
 ```sh
-cd ~/projects/dulynoted && git commit  # the repo is local; the flake reads git+file://, so commit first
 cd ~/eric-nixos && nix flake update dulynoted && nh os switch
 ```
 
-**You run this** — the rebuild restarts the units.
+**You run this** — the rebuild restarts the units. The input is `github:EBridgeford/dulynoted`, so
+`nix flake update dulynoted` re-resolves the default branch and rewrites `flake.lock`; the
+packages, the modules and this page come from that one commit. Pin a rev in
+`inputs.dulynoted.url` instead when a machine should not follow.
 
 A change to the **stored shape** (a column, a field, a meaning) is not something the code hides: per
 the project rule there is no version field and no conversion, so an old database is simply wrong.

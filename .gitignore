@@ -3,3 +3,4 @@ result
 result-*
 node_modules/
 .tear-failures/
+.orch/

@@ -46,10 +46,13 @@ Agents: read ../AGENTS.md before changing anything in this directory.
   builds the client, evaluates the module and runs the generated scripts in a
   temp dir. It never contacts the relay.
 
-The modules are not imported by any configuration here: the user imports
-`nixosModules.default` and sets `services.dulynoted.user`. Once it is enabled
-with `user = "<login user>"` on a machine with the tunnel on, provisioning and
-pairing are:
+No configuration in this repository imports the modules. The flake is public at
+github.com/EBridgeford/dulynoted, and the owner's config
+(github.com/EBridgeford/eric-nixos) consumes it from `modules/dulynoted.nix`:
+`inputs.dulynoted.url = "github:EBridgeford/dulynoted"`, then
+`imports = [ inputs.dulynoted.nixosModules.default ]` and
+`services.dulynoted = { enable = true; user = "<login user>"; ... }` for the host.
+On a machine with the tunnel on, provisioning and pairing are:
 
     systemctl status dulynoted --no-pager
     dulynoted-tunnel setup                         # creates the tunnel; last line is the URL
