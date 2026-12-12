@@ -1,0 +1,8 @@
+{
+  "name": "dulynoted-web",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@anomaly/tear": "0.3.1"
+  }
+}

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>dulynoted</title>
+    <meta name="theme-color" content="#11161d" media="(prefers-color-scheme: dark)">
+    <meta name="theme-color" content="#f4f2ec" media="(prefers-color-scheme: light)">
+    <meta name="description" content="Notes that sync to your own machine.">
+    <meta name="robots" content="noindex">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="dulynoted">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="apple-touch-icon" href="/icon-180.png">
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/style.css">
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header class="bar">
+      <h1>dulynoted</h1>
+      <p id="status" class="status" role="status" aria-live="polite">Not paired</p>
+    </header>
+
+    <main>
+      <p id="notice" class="notice" hidden></p>
+
+      <form id="composer" class="composer" autocomplete="off">
+        <label class="visually-hidden" for="new-note">New note</label>
+        <textarea id="new-note" name="new-note" rows="3" placeholder="New note - type or dictate" autocapitalize="sentences" autocomplete="off" spellcheck="true"></textarea>
+        <button id="add" type="submit" class="primary">Add</button>
+      </form>
+
+      <div class="filters" role="group" aria-label="Show notes">
+        <button id="filter-open" type="button" aria-pressed="true">Open</button>
+        <button id="filter-all" type="button" aria-pressed="false">All</button>
+      </div>
+
+      <ul id="notes" class="notes"></ul>
+
+      <form id="pair" class="pair" hidden>
+        <h2>Pair this device</h2>
+        <p>On the computer run: <code>dulynoted pair &lt;name&gt;</code> and type the code shown.</p>
+        <label class="visually-hidden" for="pair-code">Pairing code</label>
+        <input id="pair-code" name="pair-code" type="text" inputmode="text" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="XXXXX-XXXXX">
+        <button id="pair-submit" type="submit" class="primary">Pair</button>
+      </form>
+
+      <footer class="tail">
+        <button id="unpair" type="button">Unpair this device</button>
+      </footer>
+    </main>
+  </body>
+</html>
