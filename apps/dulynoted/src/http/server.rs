@@ -3,12 +3,13 @@
 //!
 //! HTTP/1.1 only. No HTTP/2, no upgrades, no `Server` header. A connection that cannot say who it
 //! is, or cannot finish a request in time, is closed rather than left to occupy a worker.
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -36,7 +37,7 @@ use super::router::AppState;
 const GRACE: Duration = Duration::from_secs(5);
 /// The reading buffer for a PROXY header, and the cap on how much is read for one.
 const PROXY_READ: usize = 512;
-/// The HTTP read buffer hyper keeps: small enough that 64 connections cannot hold megabytes.
+/// The HTTP read buffer hyper keeps: small enough that 256 connections cannot hold megabytes.
 const HTTP_BUFFER: usize = 16 * 1024;
 /// The most request headers accepted, so a header flood is a 431 rather than memory.
 const MAX_HEADERS: usize = 64;
@@ -51,13 +52,17 @@ pub struct ServerConfig {
     pub idle_timeout: Duration,
     pub proxy_timeout: Duration,
     pub max_connections: usize,
+    /// Concurrent connections one client address may hold, counted after the PROXY header is
+    /// parsed. Only enforced with `--proxy-protocol`: without it every visitor is one address.
+    pub max_connections_per_address: usize,
     pub body_limit: usize,
     /// One line per request, for stderr in production and a buffer in tests.
     pub log: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 impl ServerConfig {
-    /// The production shape: 64 connections, 10 s to send headers, 30 s per request, 60 s idle.
+    /// The production shape: 256 connections (16 per address through the tunnel), 10 s to send
+    /// headers, 30 s per request, 60 s idle.
     pub fn new(addr: SocketAddr) -> Self {
         Self {
             addr,
@@ -66,7 +71,8 @@ impl ServerConfig {
             request_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(60),
             proxy_timeout: Duration::from_secs(5),
-            max_connections: 64,
+            max_connections: 256,
+            max_connections_per_address: 16,
             body_limit: gate::BODY_LIMIT,
             log: Arc::new(|line: &str| eprintln!("{line}")),
         }
@@ -125,6 +131,75 @@ fn tell(shutdown: watch::Sender<bool>) {
     }
 }
 
+/// The concurrent connections one client address holds, so one address cannot take every slot.
+#[derive(Default)]
+struct Connections {
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl Connections {
+    /// Take a slot for `address`, or `None` at the cap.
+    fn enter(self: &Arc<Self>, address: IpAddr, cap: usize) -> Option<Slot> {
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let held = counts.entry(address).or_insert(0);
+        if *held >= cap {
+            return None;
+        }
+        *held += 1;
+        Some(Slot {
+            connections: Arc::clone(self),
+            address,
+        })
+    }
+}
+
+/// One taken slot; dropping it gives the slot back.
+struct Slot {
+    connections: Arc<Connections>,
+    address: IpAddr,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut counts = self
+            .connections
+            .counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(held) = counts.get_mut(&self.address) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                counts.remove(&self.address);
+            }
+        }
+    }
+}
+
+/// The rate table behind its lock; a panic elsewhere must not poison it.
+fn limits(state: &AppState) -> std::sync::MutexGuard<'_, super::limits::Limiter> {
+    state
+        .limits
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Count a connection refused at a cap, and log the summary line when one is due.
+fn note_drop(state: &AppState, config: &ServerConfig) {
+    let line = limits(state).note_connection_dropped();
+    if let Some(line) = line {
+        (config.log)(&line);
+    }
+}
+
+/// True for the API routes whose checks live in the gate; the gate runs the general bucket for
+/// them so the contract's 403, 415, 413, 429 order holds.
+fn gated_route(method: &axum::http::Method, path: &str) -> bool {
+    *method == axum::http::Method::POST && matches!(path, "/api/pair" | "/api/sync" | "/api/logout")
+}
+
 /// Bind and start accepting. Only a loopback address is accepted: the public side is the tunnel.
 pub async fn start(state: AppState, config: ServerConfig) -> Result<Running, String> {
     if !config.addr.ip().is_loopback() {
@@ -140,14 +215,17 @@ pub async fn start(state: AppState, config: ServerConfig) -> Result<Running, Str
     let addr = listener
         .local_addr()
         .map_err(|error| format!("cannot read the bound address: {error}"))?;
-    let router = super::router(state);
+    let router = super::router(state.clone());
     let permits = Arc::new(Semaphore::new(config.max_connections));
+    let connections = Arc::new(Connections::default());
     let (shutdown, _) = watch::channel(false);
     let task = tokio::spawn(accept_loop(
         listener,
         router,
+        state,
         Arc::clone(&config),
         Arc::clone(&permits),
+        connections,
         shutdown.subscribe(),
     ));
     Ok(Running {
@@ -160,8 +238,10 @@ pub async fn start(state: AppState, config: ServerConfig) -> Result<Running, Str
 async fn accept_loop(
     listener: TcpListener,
     router: Router,
+    state: AppState,
     config: Arc<ServerConfig>,
     permits: Arc<Semaphore>,
+    connections: Arc<Connections>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
@@ -175,16 +255,20 @@ async fn accept_loop(
             Err(_) => continue,
         };
         // At the cap the connection is accepted and dropped at once: no unauthenticated client may
-        // make the next visitor wait for a slot.
+        // make the next visitor wait for a slot. The drop is counted into the summary line, not
+        // logged per connection.
         let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
             drop(stream);
+            note_drop(&state, &config);
             continue;
         };
         let router = router.clone();
         let config = Arc::clone(&config);
+        let state = state.clone();
+        let connections = Arc::clone(&connections);
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
-            serve_connection(stream, peer, router, config, shutdown).await;
+            serve_connection(stream, peer, router, state, config, connections, shutdown).await;
             drop(permit);
         });
     }
@@ -197,7 +281,9 @@ async fn serve_connection(
     mut stream: TcpStream,
     peer: SocketAddr,
     router: Router,
+    state: AppState,
     config: Arc<ServerConfig>,
+    connections: Arc<Connections>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     drop(stream.set_nodelay(true));
@@ -209,6 +295,27 @@ async fn serve_connection(
     } else {
         (peer.ip(), Vec::new())
     };
+    // The per-address cap is only meaningful once the header names the visitor: without the
+    // PROXY protocol every connection shares the loopback address.
+    let _address_slot = if config.proxy_protocol {
+        match connections.enter(client, config.max_connections_per_address) {
+            Some(slot) => Some(slot),
+            None => {
+                // Over this address's cap: answer a well-formed refusal, then close.
+                let bytes = errors::raw_json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    errors::CONNECTIONS,
+                    Some(5),
+                );
+                drop(stream.write_all(&bytes).await);
+                drop(stream.flush().await);
+                note_drop(&state, &config);
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let io = Prefixed {
         prefix,
         offset: 0,
@@ -218,14 +325,17 @@ async fn serve_connection(
     let base = tokio::time::Instant::now();
     let service = {
         let router = router.clone();
+        let state = state.clone();
         let config = Arc::clone(&config);
         let activity = Arc::clone(&activity);
         service_fn(move |request: Request<Incoming>| {
             let router = router.clone();
+            let state = state.clone();
             let config = Arc::clone(&config);
             let activity = Arc::clone(&activity);
             async move {
-                let response = serve_request(request, router, config, client, activity, base).await;
+                let response =
+                    serve_request(request, router, state, config, client, activity, base).await;
                 Ok::<Response<Body>, Infallible>(response)
             }
         })
@@ -278,6 +388,7 @@ async fn serve_connection(
 async fn serve_request(
     request: Request<Incoming>,
     router: Router,
+    state: AppState,
     config: Arc<ServerConfig>,
     client: IpAddr,
     activity: Arc<AtomicU64>,
@@ -285,11 +396,12 @@ async fn serve_request(
 ) -> Response<Body> {
     mark(&activity, base);
     let method = request.method().clone();
-    let path = log_path(request.uri().path());
+    let uri_path = request.uri().path();
+    let path = log_path(uri_path);
     // An API request is the gate's to refuse so its status order holds (a cross-site request with
     // a huge declared body is 403, not 413). Everything else answers without reading a body, so
     // there is nothing to gain by accepting a large one.
-    if !request.uri().path().starts_with("/api/")
+    if !uri_path.starts_with("/api/")
         && let Some(length) = declared_length(&request)
         && length > config.body_limit as u64
     {
@@ -300,6 +412,21 @@ async fn serve_request(
         write_log(&config, &method, &path, response.status(), None, client);
         mark(&activity, base);
         return response;
+    }
+    // The general bucket covers every request. The three gated API routes are left to the gate so
+    // 403, 415 and 413 still come before their 429; everything else is checked here, before the
+    // router or a body is touched.
+    if !gated_route(&method, uri_path) {
+        let refusal = limits(&state).general(client);
+        if let Err(retry) = refusal {
+            let response = errors::with_security_headers(errors::too_many(retry));
+            let line = limits(&state).note_rate_limited(client);
+            if let Some(line) = line {
+                (config.log)(&line);
+            }
+            mark(&activity, base);
+            return response;
+        }
     }
     let mut request = request.map(Body::new);
     request.extensions_mut().insert(ClientAddr(client));
@@ -312,15 +439,23 @@ async fn serve_request(
             errors::TIMEOUT,
         )),
     };
-    let device = gate::device_label(&response);
-    write_log(
-        &config,
-        &method,
-        &path,
-        response.status(),
-        device.as_deref(),
-        client,
-    );
+    if gate::rate_limited(&response) {
+        // A general-bucket refusal is not logged per request: a flood must not fill the log.
+        let line = limits(&state).note_rate_limited(client);
+        if let Some(line) = line {
+            (config.log)(&line);
+        }
+    } else {
+        let device = gate::device_label(&response);
+        write_log(
+            &config,
+            &method,
+            &path,
+            response.status(),
+            device.as_deref(),
+            client,
+        );
+    }
     mark(&activity, base);
     response
 }

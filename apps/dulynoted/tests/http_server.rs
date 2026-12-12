@@ -62,6 +62,17 @@ impl TestServer {
         self.lines().last().cloned().unwrap_or_default()
     }
 
+    /// Wait for the log to carry `needle`, for a line written just after the socket reaction.
+    fn wait_for_line(&self, needle: &str) -> bool {
+        for _ in 0..100 {
+            if self.lines().iter().any(|line| line.contains(needle)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
     fn stop(self) {
         let Self {
             runtime, running, ..
@@ -341,6 +352,11 @@ fn at_the_connection_cap_new_connections_are_refused() {
         "the extra connection is accepted and closed at once"
     );
     assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        server.wait_for_line("closed 1 connections at the cap"),
+        "the drop is counted in the summary line: {:?}",
+        server.lines()
+    );
 
     // The connections that hold the slots are untouched.
     idle_one.write(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
@@ -534,6 +550,140 @@ Content-Length: 20000000
     server.stop();
 }
 
+#[test]
+fn one_address_cannot_take_every_connection() {
+    let server = TestServer::start(|config| {
+        config.proxy_protocol = true;
+        config.proxy_timeout = Duration::from_millis(500);
+        config.max_connections = 8;
+        config.max_connections_per_address = 2;
+    });
+
+    // Two connections from one tunnelled address hold every slot it may have.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut client = server.client();
+        client.write(b"PROXY TCP4 198.51.100.7 0.0.0.0 12345 443\r\n");
+        std::thread::sleep(Duration::from_millis(100));
+        held.push(client);
+    }
+
+    // The third from the same address is answered, then closed.
+    let mut third = server.client();
+    third.write(b"PROXY TCP4 198.51.100.7 0.0.0.0 12345 443\r\n");
+    let answer = third
+        .read()
+        .unwrap_or_else(|| panic!("no answer; log: {:?}", server.lines()));
+    assert_eq!(answer.status, 503);
+    assert_eq!(answer.header("retry-after"), Some("5"));
+    assert_eq!(answer.header("content-type"), Some("application/json"));
+    assert_eq!(answer.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(
+        answer.header("content-security-policy"),
+        Some(http_support::CSP)
+    );
+    assert_eq!(answer.body, "{\"error\":\"too many connections\"}");
+    assert!(third.read().is_none(), "the refusal closes the connection");
+
+    // Another address gets through, so one address's cap is not everyone's.
+    let mut other = server.client();
+    other.write(b"PROXY TCP4 203.0.113.9 0.0.0.0 12345 443\r\nGET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert_eq!(other.read().expect("an answer").status, 200);
+
+    // The connections that hold the slots are untouched.
+    held[0].write(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert_eq!(held[0].read().expect("an answer").status, 200);
+    assert!(
+        server.wait_for_line("closed 1 connections at the cap"),
+        "the 503 is counted in the summary line: {:?}",
+        server.lines()
+    );
+    server.stop();
+}
+
+#[test]
+fn a_general_bucket_flood_is_summarized_not_logged_per_request() {
+    let server = TestServer::start(|_| {});
+    let mut client = server.client();
+    let mut refused = 0;
+    for _ in 0..650 {
+        if client.request("GET", "/healthz", &[], None).status == 429 {
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 50, "the burst over 600 is refused");
+
+    // No per-request line for a general refusal, and one summary line for the whole burst.
+    let lines = server.lines();
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("GET /healthz 429")),
+        "a general refusal must not be logged one by one: {lines:?}"
+    );
+    let summaries: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("rate-limited"))
+        .collect();
+    assert_eq!(summaries.len(), 1, "{lines:?}");
+    assert!(
+        summaries[0].contains("rate-limited 1 requests from 1 addresses"),
+        "{}",
+        summaries[0]
+    );
+
+    // A later window gets its own line; the burst has to drain the refilled bucket again.
+    server.fixture.clock.advance(10_000);
+    for _ in 0..601 {
+        let _ = client.request("GET", "/healthz", &[], None).status;
+    }
+    assert!(server.wait_for_line("rate-limited"));
+    let summaries = server
+        .lines()
+        .iter()
+        .filter(|line| line.contains("rate-limited"))
+        .count();
+    assert_eq!(summaries, 2);
+    server.stop();
+}
+
+#[test]
+fn a_general_bucket_refusal_from_the_gate_is_summarized_too() {
+    let server = TestServer::start(|_| {});
+    let mut client = server.client();
+    let mut refused = 0;
+    for _ in 0..650 {
+        let answer = client.request(
+            "POST",
+            "/api/sync",
+            &[("Content-Type", "application/json")],
+            Some("{\"store\":null,\"after\":0,\"ops\":[]}"),
+        );
+        if answer.status == 429 {
+            assert_eq!(answer.body, "{\"error\":\"too many requests\"}");
+            refused += 1;
+        } else {
+            assert_eq!(answer.status, 401);
+        }
+    }
+    assert_eq!(refused, 50);
+    let lines = server.lines();
+    assert!(
+        !lines.iter().any(|line| line.contains("429")),
+        "a general refusal from the gate is not logged one by one: {lines:?}"
+    );
+    let summaries: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("rate-limited"))
+        .collect();
+    assert_eq!(summaries.len(), 1, "{lines:?}");
+    assert!(
+        summaries[0].contains("rate-limited 1 requests from 1 addresses"),
+        "{}",
+        summaries[0]
+    );
+    server.stop();
+}
 #[test]
 fn a_store_failure_answers_500_and_keeps_the_service_up() {
     let server = TestServer::start(|_| {});

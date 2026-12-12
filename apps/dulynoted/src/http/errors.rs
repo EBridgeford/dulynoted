@@ -37,6 +37,8 @@ pub const NOT_FOUND: &str = "not found";
 pub const METHOD: &str = "method not allowed";
 pub const PAIR: &str = "invalid or expired code";
 pub const TIMEOUT: &str = "request timed out";
+pub const FULL: &str = "store full";
+pub const CONNECTIONS: &str = "too many connections";
 
 /// Attach every security header. The only place the list is applied, for router responses and for
 /// the responses the socket shell makes itself (408, a pre-emptive 413).
@@ -85,6 +87,35 @@ pub fn method_not_allowed(allow: &'static str) -> Response {
         response.headers_mut().insert(ALLOW, value);
     }
     response
+}
+
+/// A complete HTTP/1.1 response as bytes, for a refusal written straight to the socket before
+/// hyper speaks: the per-address connection cap. It carries the same headers as every other
+/// response and always closes the connection.
+pub fn raw_json_error(
+    status: StatusCode,
+    message: &'static str,
+    retry_after: Option<u64>,
+) -> Vec<u8> {
+    let body = format!("{{\"error\":\"{message}\"}}");
+    let mut out = format!(
+        "HTTP/1.1 {} {}\r\n",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("")
+    );
+    out.push_str("content-type: application/json\r\ncache-control: no-store\r\n");
+    if let Some(retry) = retry_after {
+        out.push_str(&format!("retry-after: {retry}\r\n"));
+    }
+    for (name, value) in SECURITY_HEADERS {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str(&format!(
+        "content-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    ));
+    out.push_str(&body);
+    out.into_bytes()
 }
 
 /// A serialised JSON document, for the successful API answers.

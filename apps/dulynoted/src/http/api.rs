@@ -1,6 +1,6 @@
 //! The `/api/*` wire shapes and the store work they cause, as plain synchronous functions over
 //! `&mut Store` so every rule can be tested without a socket or a runtime.
-use dulynoted_store::{Delete, Note, Put, SetHandled, Store};
+use dulynoted_store::{Delete, Error, Note, Put, SetHandled, Store};
 
 /// The most operations one sync request may carry.
 pub const MAX_OPS: usize = 100;
@@ -205,6 +205,23 @@ impl NoteView {
     }
 }
 
+/// Why a sync did not produce an answer. The store being full is its own status, so the page is
+/// told to make room instead of retrying a request that can never succeed.
+#[derive(Debug)]
+pub enum SyncFailure {
+    Full,
+    Store(Error),
+}
+
+impl From<Error> for SyncFailure {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Full => SyncFailure::Full,
+            other => SyncFailure::Store(other),
+        }
+    }
+}
+
 /// The body of a successful sync.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -228,7 +245,23 @@ pub fn apply_sync(
     request: &SyncRequest,
     ops: &[ValidOp],
     now_ms: i64,
-) -> Result<SyncReply, dulynoted_store::Error> {
+) -> Result<SyncReply, SyncFailure> {
+    // A batch that could cross the store's row cap is refused whole before the first operation
+    // runs, so the page never sees half a batch applied. Every put is counted, including one
+    // that would edit an existing row: that over-counts by at most the batch size and can only
+    // refuse near the cap, never allow a batch past it.
+    let creating = ops
+        .iter()
+        .filter(|op| matches!(op, ValidOp::Put { .. }))
+        .count();
+    if creating > 0 {
+        let stats = store.stats()?;
+        let held = usize::try_from(stats.total + stats.deleted).unwrap_or(usize::MAX);
+        if held.saturating_add(creating) > dulynoted_store::MAX_NOTES {
+            return Err(SyncFailure::Full);
+        }
+    }
+
     let head = store.head_rev()?;
     let mut after = request.after;
     let mut reset = false;

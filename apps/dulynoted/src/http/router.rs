@@ -19,6 +19,14 @@ use super::errors;
 use super::gate::{self, ApiBody, Gated, LogDevice};
 use super::limits::Limiter;
 
+/// The rate table behind its lock. A panic elsewhere while it was borrowed must not poison it.
+fn limits(state: &AppState) -> std::sync::MutexGuard<'_, Limiter> {
+    state
+        .limits
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// How many idle store connections the file pool keeps for reuse.
 const IDLE_STORES: usize = 4;
 
@@ -290,8 +298,12 @@ async fn pair(State(state): State<AppState>, gated: Gated<api::PairRequest>) -> 
                 .insert(LogDevice(Some(paired.device.clone())));
             response
         }
-        // Unknown, expired and malformed codes are indistinguishable on purpose.
-        Ok(Ok(None)) => errors::json_error(StatusCode::FORBIDDEN, errors::PAIR),
+        // Unknown, expired and malformed codes are indistinguishable on purpose. Only a failed
+        // redeem spends the pairing budget, so a correct code always gets its attempt.
+        Ok(Ok(None)) => {
+            limits(&state).pair_spend(gated.client);
+            errors::json_error(StatusCode::FORBIDDEN, errors::PAIR)
+        }
         Ok(Err(_)) | Err(_) => store_failed(),
     }
 }
@@ -309,11 +321,19 @@ async fn sync(State(state): State<AppState>, gated: Gated<api::SyncRequest>) -> 
     let request = gated.body;
     let task_device = device.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        stores.with(|store| api::apply_sync(store, &task_device, &request, &ops, now))
+        stores.with(
+            |store| match api::apply_sync(store, &task_device, &request, &ops, now) {
+                Ok(reply) => Ok(Some(reply)),
+                Err(api::SyncFailure::Full) => Ok(None),
+                Err(api::SyncFailure::Store(error)) => Err(error),
+            },
+        )
     })
     .await;
     match outcome {
-        Ok(Ok(reply)) => {
+        // The store is full: nothing of this batch was applied.
+        Ok(Ok(None)) => errors::json_error(StatusCode::INSUFFICIENT_STORAGE, errors::FULL),
+        Ok(Ok(Some(reply))) => {
             let mut response = errors::json(StatusCode::OK, &reply);
             if gated.refreshed {
                 response

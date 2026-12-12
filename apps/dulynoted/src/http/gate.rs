@@ -5,6 +5,10 @@
 //! unauthenticated client learns nothing about whether its body would have parsed. The checks in
 //! order are: cross-site (403), content type (415), body size (413), rate (429), authentication
 //! (401), body shape (400). Anything the store cannot do is 500.
+//!
+//! The rate checks that need nothing but the client address (the general bucket, the pairing peek
+//! and the failed-authentication peek) run before the body is read, so a refused client cannot
+//! make the service buffer its 2 MiB first.
 use std::net::{IpAddr, Ipv4Addr};
 
 use axum::extract::{FromRequest, Request};
@@ -18,6 +22,10 @@ use super::router::AppState;
 /// so, and while reading otherwise.
 pub const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
+/// The most credential cookies one request may carry. More than this is treated as no cookie at
+/// all, so a header full of junk cannot make the service hash credentials without bound.
+pub const MAX_COOKIES: usize = 4;
+
 /// The request's client address. The socket shell inserts it; the tests insert it themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientAddr(pub IpAddr);
@@ -26,6 +34,11 @@ pub struct ClientAddr(pub IpAddr);
 /// response; the socket shell reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogDevice(pub Option<String>);
+
+/// Marks a `429` produced by the general per-address bucket. Those refusals are counted into one
+/// summary line instead of being logged one by one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateLimited;
 
 /// A body type that knows whether it needs a device cookie.
 pub trait ApiBody: serde::de::DeserializeOwned + Send {
@@ -82,6 +95,42 @@ impl<T: ApiBody> FromRequest<AppState> for Gated<T> {
                 errors::TOO_LARGE,
             ));
         }
+
+        // Every credential the request presents, so a stale cookie in front of a good one cannot
+        // shadow it. The list is read before the body because the auth checks need only headers.
+        let credentials = cookie_values(&headers);
+
+        let refused = {
+            let mut limiter = lock(&state);
+            limiter.general(client)
+        };
+        if let Err(retry) = refused {
+            return Err(general_refusal(retry));
+        }
+
+        if T::AUTHENTICATED {
+            // Only a request that presented a credential can spend the failed-auth budget, so an
+            // anonymous flood cannot lock the address's real devices out.
+            if !credentials.is_empty() {
+                let blocked = {
+                    let mut limiter = lock(&state);
+                    limiter.failed_auth_blocked(client)
+                };
+                if let Err(retry) = blocked {
+                    return Err(errors::too_many(retry));
+                }
+            }
+        } else {
+            // A pairing attempt is checked here but spent only when the redeem fails.
+            let blocked = {
+                let mut limiter = lock(&state);
+                limiter.pair_peek(client)
+            };
+            if let Err(retry) = blocked {
+                return Err(errors::too_many(retry));
+            }
+        }
+
         let bytes = match axum::body::to_bytes(body, BODY_LIMIT).await {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -92,30 +141,15 @@ impl<T: ApiBody> FromRequest<AppState> for Gated<T> {
             }
         };
 
-        // The rate checks come before authentication: a guessing client must be stopped before it
-        // can make the service hash a credential.
-        if T::AUTHENTICATED {
-            let mut limiter = lock(&state);
-            if let Err(retry) = limiter.failed_auth_blocked(client) {
-                drop(limiter);
-                return Err(errors::too_many(retry));
-            }
-        } else {
-            let mut limiter = lock(&state);
-            let attempt = limiter.pair_attempt(client);
-            drop(limiter);
-            if let Err(retry) = attempt {
-                return Err(errors::too_many(retry));
-            }
-        }
-
         let (device, credential, refreshed) = if T::AUTHENTICATED {
-            match authenticate(&state, &headers).await? {
+            match authenticate(&state, &credentials).await? {
                 Some((device, credential, refreshed)) => {
                     (Some(device), Some(credential), refreshed)
                 }
                 None => {
-                    lock(&state).failed_auth(client);
+                    if !credentials.is_empty() {
+                        lock(&state).failed_auth(client);
+                    }
                     return Err(errors::json_error(
                         StatusCode::UNAUTHORIZED,
                         errors::UNAUTHORIZED,
@@ -127,9 +161,10 @@ impl<T: ApiBody> FromRequest<AppState> for Gated<T> {
         };
 
         if let Some(device) = &device {
-            let mut limiter = lock(&state);
-            let request = limiter.device_request(device);
-            drop(limiter);
+            let request = {
+                let mut limiter = lock(&state);
+                limiter.device_request(device)
+            };
             if let Err(retry) = request {
                 return Err(errors::too_many(retry));
             }
@@ -140,6 +175,9 @@ impl<T: ApiBody> FromRequest<AppState> for Gated<T> {
         let body = match serde_json::from_slice::<T>(&bytes) {
             Ok(body) => body,
             Err(_) => {
+                if !T::AUTHENTICATED {
+                    lock(&state).pair_spend(client);
+                }
                 return Err(errors::json_error(StatusCode::BAD_REQUEST, errors::INVALID));
             }
         };
@@ -162,24 +200,38 @@ fn lock(state: &AppState) -> std::sync::MutexGuard<'_, super::limits::Limiter> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Verify the cookie against the store. `Ok(None)` means the credential is unknown or the device
-/// was revoked; a store failure is 500.
+/// A `429` from the general bucket, marked so the socket shell summarizes instead of logging it.
+fn general_refusal(retry: u64) -> Response {
+    let mut response = errors::too_many(retry);
+    response.extensions_mut().insert(RateLimited);
+    response
+}
+
+/// Verify every credential the request presented against the store; the first that verifies wins.
+/// `Ok(None)` means none is known or every device was revoked; a store failure is 500.
 async fn authenticate(
     state: &AppState,
-    headers: &HeaderMap,
+    credentials: &[String],
 ) -> Result<Option<(String, String, bool)>, Response> {
-    let Some(credential) = cookie_value(headers) else {
+    if credentials.is_empty() {
         return Ok(None);
-    };
+    }
+    let candidates = credentials.to_vec();
     let now = (state.clock)();
     let stores = state.stores.clone();
-    let presented = credential.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        stores.with(|store| store.device_verify(&presented, now))
+        stores.with(|store| {
+            for candidate in &candidates {
+                if let Some(seen) = store.device_verify(candidate, now)? {
+                    return Ok(Some((candidate.clone(), seen.device, seen.refreshed)));
+                }
+            }
+            Ok(None)
+        })
     })
     .await;
     match outcome {
-        Ok(Ok(Some(seen))) => Ok(Some((seen.device, credential, seen.refreshed))),
+        Ok(Ok(Some((credential, device, refreshed)))) => Ok(Some((device, credential, refreshed))),
         Ok(Ok(None)) => Ok(None),
         Ok(Err(_)) | Err(_) => Err(errors::json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -188,9 +240,11 @@ async fn authenticate(
     }
 }
 
-/// The cookie value, if it is exactly 64 lowercase hex characters. Anything else counts as no
-/// cookie at all, so a malformed or truncated cookie is simply unauthenticated.
-pub fn cookie_value(headers: &HeaderMap) -> Option<String> {
+/// Every well-formed `__Host-dulynoted` value across all `Cookie` headers, in order. A value must
+/// be exactly 64 lowercase hex characters; any other value under that name is ignored. More than
+/// [`MAX_COOKIES`] candidates is treated as none, so a header full of junk costs nothing.
+pub fn cookie_values(headers: &HeaderMap) -> Vec<String> {
+    let mut values = Vec::new();
     for header in headers.get_all(header::COOKIE) {
         let Ok(text) = header.to_str() else {
             continue;
@@ -202,12 +256,16 @@ pub fn cookie_value(headers: &HeaderMap) -> Option<String> {
             if name.trim() != COOKIE_NAME {
                 continue;
             }
-            if is_credential(value.trim()) {
-                return Some(value.trim().to_owned());
+            let value = value.trim();
+            if is_credential(value) {
+                values.push(value.to_owned());
             }
         }
     }
-    None
+    if values.len() > MAX_COOKIES {
+        return Vec::new();
+    }
+    values
 }
 
 fn is_credential(value: &str) -> bool {
@@ -293,4 +351,9 @@ pub fn device_label(response: &Response) -> Option<String> {
         .extensions()
         .get::<LogDevice>()
         .and_then(|label| label.0.clone())
+}
+
+/// True when the response is a `429` from the general bucket, which is summarized in the log.
+pub fn rate_limited(response: &Response) -> bool {
+    response.extensions().get::<RateLimited>().is_some()
 }

@@ -84,6 +84,21 @@ impl Fixture {
         }
     }
 
+    /// A fixture whose store refuses a new row past `max_notes`, for the full-store path.
+    pub fn limited(max_notes: usize) -> Self {
+        let mut store = Store::open_in_memory("amd").expect("store");
+        store.set_max_notes(max_notes);
+        let store = Arc::new(Mutex::new(store));
+        let clock = Clock::new(NOW);
+        let state = AppState::new(Stores::shared(Arc::clone(&store)), clock.handle());
+        Self {
+            router: router(state.clone()),
+            store,
+            state,
+            clock,
+        }
+    }
+
     /// A router whose every store call fails, for the 500 path.
     pub fn broken() -> Self {
         let clock = Clock::new(NOW);

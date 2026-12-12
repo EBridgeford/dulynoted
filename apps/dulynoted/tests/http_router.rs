@@ -10,6 +10,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use dulynoted::http::limits::{Limiter, MAX_KEYS};
+use dulynoted_store::{Hlc, Note};
 use serde_json::json;
 
 use http_support::{
@@ -303,10 +304,16 @@ async fn the_checks_run_in_the_contract_order() {
     let response = send(&fixture, post("/api/sync", "{not json", None)).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-    // Rate beats authentication: thirty failed attempts close the address to everyone.
+    // Rate beats authentication: thirty failed attempts with a well-formed but wrong credential
+    // close the address to everyone, while a request with no cookie never spends that budget.
     let limited = Fixture::new();
+    let wrong = cookie(&"a".repeat(64));
     for _ in 0..30 {
-        let response = send(&limited, post("/api/sync", &empty_sync(None, 0), None)).await;
+        let response = send(
+            &limited,
+            post("/api/sync", &empty_sync(None, 0), Some(&wrong)),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
     let good = limited.cookie("phone");
@@ -533,20 +540,13 @@ async fn pair_is_rate_limited_per_address_and_globally() {
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(header(&response, "retry-after").as_deref(), Some("12"));
 
-    // Twenty attempts across five addresses exhaust the global bucket too.
+    // Sixty attempts across twelve addresses exhaust the global bucket too.
     let global = Fixture::new();
-    for (index, address) in [
-        "198.51.100.1",
-        "198.51.100.2",
-        "198.51.100.3",
-        "198.51.100.4",
-        "198.51.100.5",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let client: IpAddr = address.parse().expect("address");
-        for _ in 0..4 {
+    let addresses: Vec<IpAddr> = (1..=12)
+        .map(|last| IpAddr::V4(Ipv4Addr::new(198, 51, 100, last)))
+        .collect();
+    for (index, client) in addresses.iter().enumerate() {
+        for _ in 0..5 {
             let request = with_client(
                 Request::builder()
                     .method(Method::POST)
@@ -555,13 +555,13 @@ async fn pair_is_rate_limited_per_address_and_globally() {
                     .header("content-type", "application/json")
                     .body(Body::from("{\"code\":\"nope\"}"))
                     .expect("request"),
-                client,
+                *client,
             );
             let response = send(&global, request).await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "address {index}");
         }
     }
-    let other: IpAddr = "198.51.100.6".parse().expect("address");
+    let other: IpAddr = "198.51.100.13".parse().expect("address");
     let request = with_client(
         Request::builder()
             .method(Method::POST)
@@ -574,7 +574,7 @@ async fn pair_is_rate_limited_per_address_and_globally() {
     );
     let response = send(&global, request).await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(header(&response, "retry-after").as_deref(), Some("3"));
+    assert_eq!(header(&response, "retry-after").as_deref(), Some("1"));
 }
 
 #[tokio::test]
@@ -940,6 +940,293 @@ async fn a_device_is_limited_to_240_requests_a_minute() {
     assert_eq!(header(&response, "retry-after").as_deref(), Some("1"));
 }
 
+#[tokio::test]
+async fn a_pairing_guess_and_a_failed_auth_are_separate_budgets() {
+    // The end-to-end failure: four wrong pair codes used to drain the address's failed-auth
+    // budget, so a correctly paired device was refused with 429.
+    let fixture = Fixture::new();
+    let good = fixture.cookie("tablet");
+    for _ in 0..4 {
+        let response = send(&fixture, post("/api/pair", "{\"code\":\"nope\"}", None)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let response = send(
+        &fixture,
+        post("/api/sync", &empty_sync(None, 0), Some(&good)),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a paired device is not locked out by pairing guesses"
+    );
+
+    // The other direction: a drained failed-auth budget leaves the pairing budget alone.
+    let reversed = Fixture::new();
+    let wrong = cookie(&"b".repeat(64));
+    for _ in 0..30 {
+        let response = send(
+            &reversed,
+            post("/api/sync", &empty_sync(None, 0), Some(&wrong)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let code = reversed.code("phone");
+    let response = send(
+        &reversed,
+        post("/api/pair", &json!({ "code": code }).to_string(), None),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "pairing has its own budget"
+    );
+}
+
+#[tokio::test]
+async fn a_cookie_less_flood_does_not_lock_out_a_paired_device() {
+    let fixture = Fixture::new();
+    let good = fixture.cookie("phone");
+    for index in 0..100 {
+        let response = send(&fixture, post("/api/sync", &empty_sync(None, 0), None)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "request {index}"
+        );
+    }
+    let response = send(
+        &fixture,
+        post("/api/sync", &empty_sync(None, 0), Some(&good)),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a request without a cookie never spends the failed-auth budget"
+    );
+}
+
+#[tokio::test]
+async fn pair_tokens_are_spent_only_when_a_redeem_fails() {
+    // A correct code still redeems after four wrong guesses from the same address.
+    let fixture = Fixture::new();
+    for _ in 0..4 {
+        let response = send(&fixture, post("/api/pair", "{\"code\":\"nope\"}", None)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let code = fixture.code("phone");
+    let response = send(
+        &fixture,
+        post("/api/pair", &json!({ "code": code }).to_string(), None),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Five wrong guesses close the address: the correct code is refused with 429, not 403.
+    let closed = Fixture::new();
+    for _ in 0..5 {
+        let response = send(&closed, post("/api/pair", "{\"code\":\"nope\"}", None)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let code = closed.code("phone");
+    let response = send(
+        &closed,
+        post("/api/pair", &json!({ "code": code }).to_string(), None),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Successful redeems never consume the budget: six devices pair in a row, then a wrong code
+    // is still a 403 rather than a 429.
+    let many = Fixture::new();
+    for index in 0..6 {
+        let code = many.code(&format!("device{index}"));
+        let response = send(
+            &many,
+            post("/api/pair", &json!({ "code": code }).to_string(), None),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "device {index}");
+    }
+    let response = send(&many, post("/api/pair", "{\"code\":\"nope\"}", None)).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn every_well_formed_cookie_is_tried_in_order() {
+    let fixture = Fixture::new();
+    let credential = fixture.credential("phone");
+    let junk = "0".repeat(64);
+    let body = empty_sync(None, 0);
+    let request = raw(
+        Method::POST,
+        "/api/sync",
+        &[
+            ("host", "notes.example"),
+            ("content-type", "application/json"),
+            ("cookie", &cookie(&junk)),
+            ("cookie", &cookie(&credential)),
+        ],
+        body.as_bytes(),
+    );
+    let response = send(&fixture, request).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a junk cookie in front of a good one must not shadow it"
+    );
+
+    // More than four candidates is treated as no cookie at all.
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/api/sync")
+        .header("host", "notes.example")
+        .header("content-type", "application/json");
+    for _ in 0..5 {
+        builder = builder.header("cookie", cookie(&junk));
+    }
+    let request = with_client(
+        builder.body(Body::from(body.clone())).expect("request"),
+        CLIENT,
+    );
+    let response = send(&fixture, request).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_general_bucket_covers_every_api_request_first() {
+    let fixture = Fixture::new();
+    let body = empty_sync(None, 0);
+    for index in 0..600 {
+        let response = send(&fixture, post("/api/sync", &body, None)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "request {index}"
+        );
+    }
+    let response = send(&fixture, post("/api/sync", &body, None)).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(header(&response, "retry-after").as_deref(), Some("1"));
+    assert_security(&response);
+
+    // 403, 415 and 413 still come before the general 429.
+    let response = send(
+        &fixture,
+        raw(
+            Method::POST,
+            "/api/sync",
+            &[
+                ("host", "notes.example"),
+                ("content-type", "application/json"),
+                ("sec-fetch-site", "cross-site"),
+            ],
+            b"{}",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = send(
+        &fixture,
+        raw(
+            Method::POST,
+            "/api/sync",
+            &[
+                ("host", "notes.example"),
+                ("content-type", "application/json"),
+                ("content-length", "3000000"),
+            ],
+            b"",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Another address has its own budget.
+    let other: IpAddr = "198.51.100.44".parse().expect("address");
+    let good = fixture.cookie("phone");
+    let request = with_client(
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/sync")
+            .header("host", "notes.example")
+            .header("content-type", "application/json")
+            .header("cookie", good)
+            .body(Body::from(body))
+            .expect("request"),
+        other,
+    );
+    let response = send(&fixture, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_batch_that_would_fill_the_store_is_refused_whole_with_507() {
+    // One row short of the production cap: two creating puts cannot fit, and the pre-check
+    // refuses the batch before the first operation runs.
+    let fixture = Fixture::new();
+    let head = {
+        let mut store = fixture.store();
+        let rows: Vec<Note> = (0..dulynoted_store::MAX_NOTES - 1)
+            .map(|index| Note {
+                id: format!("fill{index}"),
+                created_ms: 0,
+                text: "text".to_owned(),
+                deleted: false,
+                origin: "cli".to_owned(),
+                edited_ms: 0,
+                edit: Hlc::new(0, 0, "peer"),
+                handled_ms: None,
+                handled_outcome: None,
+                handled: Hlc::new(0, 0, "peer"),
+            })
+            .collect();
+        store.merge(&rows, http_support::NOW).expect("fill");
+        store.head_rev().expect("rev")
+    };
+    let good = fixture.cookie("phone");
+    let body = json!({
+        "store": null,
+        "after": 0,
+        "ops": [
+            {"op": "put", "id": "new1", "text": "one", "createdMs": 1},
+            {"op": "put", "id": "new2", "text": "two", "createdMs": 1},
+        ],
+    })
+    .to_string();
+    let response = send(&fixture, post("/api/sync", &body, Some(&good))).await;
+    assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
+    assert_security(&response);
+    assert_eq!(text(response).await, "{\"error\":\"store full\"}");
+
+    let store = fixture.store();
+    assert!(store.get("new1").expect("get").is_none());
+    assert_eq!(store.head_rev().expect("rev"), head);
+}
+
+#[tokio::test]
+async fn a_batch_over_a_lowered_cap_is_answered_507() {
+    // A store whose cap was lowered below the shared constant (a test hook) is refused by the
+    // store itself; the API still answers 507 instead of 500.
+    let fixture = Fixture::limited(1);
+    let good = fixture.cookie("phone");
+    let body = json!({
+        "store": null,
+        "after": 0,
+        "ops": [
+            {"op": "put", "id": "one", "text": "one", "createdMs": 1},
+            {"op": "put", "id": "two", "text": "two", "createdMs": 1},
+        ],
+    })
+    .to_string();
+    let response = send(&fixture, post("/api/sync", &body, Some(&good))).await;
+    assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(text(response).await, "{\"error\":\"store full\"}");
+}
+
 #[test]
 fn the_limiter_map_is_capped() {
     // The router's own limiter is capped the same way; this asserts the rule without 4096 requests.
@@ -947,8 +1234,8 @@ fn the_limiter_map_is_capped() {
     let mut limiter = Limiter::new(clock);
     for index in 0..(MAX_KEYS as u32 * 2) {
         let address = IpAddr::V4(Ipv4Addr::from(index.wrapping_mul(2_654_435_761)));
-        if limiter.pair_attempt(address).is_err() {
-            // The global bucket refuses after twenty; the address key still exists.
+        if limiter.pair_peek(address).is_err() {
+            // The global bucket refuses after sixty; the address key still exists.
         }
     }
     assert!(limiter.len() <= MAX_KEYS);

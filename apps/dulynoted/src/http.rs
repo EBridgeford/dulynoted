@@ -41,6 +41,9 @@ pub fn serve(
             addr.ip()
         ));
     }
+    if let Some(line) = no_proxy_notice(proxy_protocol) {
+        eprintln!("{line}");
+    }
     // Open once here so a database that cannot be opened or created fails at startup instead of
     // on the first visitor's request; the pool keeps that connection for reuse.
     let stores = Stores::open_file(db, node)?;
@@ -59,6 +62,19 @@ pub fn serve(
         running.stop().await;
         Ok(())
     })
+}
+
+/// The one-line notice for `serve` without `--proxy-protocol`: every visitor is then the
+/// loopback address for the rate limits, which is fine on loopback and wrong behind a tunnel.
+pub fn no_proxy_notice(proxy_protocol: bool) -> Option<&'static str> {
+    if proxy_protocol {
+        None
+    } else {
+        Some(
+            "dulynoted: serving without --proxy-protocol: every visitor shares one client address \
+             for rate limits (fine on loopback; never put a tunnel in front without the flag)",
+        )
+    }
 }
 
 /// Resolve when the service is asked to stop, from either signal.
@@ -96,6 +112,14 @@ mod tests {
         let error = serve(missing, None, "[::]:8788", false).expect_err("refused");
         assert!(error.contains("loopback"), "{error}");
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn the_no_proxy_notice_is_printed_only_without_the_flag() {
+        let notice = no_proxy_notice(false).expect("a notice without the flag");
+        assert!(notice.contains("one client address"), "{notice}");
+        assert!(notice.contains("--proxy-protocol"), "{notice}");
+        assert_eq!(no_proxy_notice(true), None);
     }
 
     #[test]

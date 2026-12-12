@@ -440,8 +440,9 @@ for i in $(seq 1 30); do
     *) fail "pair-code guess $i" "403 or 429" "HTTP $status" ;;
   esac
 done
+# Five pairing attempts per address per minute: the sixth is refused.
 [ -n "$FIRST_429" ] || fail "pair-code guessing" "a 429 within 30 wrong codes" "never"
-[ "$FIRST_429" -le 10 ] || fail "pair-code guessing" "429 before long" \
+[ "$FIRST_429" -eq 6 ] || fail "pair-code guessing" "the first 429 on attempt 6" \
   "the first 429 was attempt $FIRST_429"
 case "$RETRY_AFTER" in
   ''|*[!0-9]*) fail "the 429 Retry-After" "a whole number of seconds" "${RETRY_AFTER:-<absent>}" ;;
@@ -451,6 +452,35 @@ esac
 "$BIN/dulynoted" --db "$F_DB" device list --json > "$TMP/f-devices.json" \
   || fail "device list on the rate-limited store" "exit 0" "non-zero"
 jq_check "$TMP/f-devices.json" "guessing paired no device" 'length == 0'
+
+# The pairing and failed-auth budgets are separate, and a request with no cookie never touches
+# the failed-auth one: a paired device keeps syncing through a flood of anonymous requests and
+# through a few guessed codes.
+G_DB="$TMP/f/f2/notes.db"
+mkdir -p "$TMP/f/f2"
+G_PORT=$(free_port)
+G_URL="http://127.0.0.1:$G_PORT"
+start_serve "$G_DB" "$G_PORT" "$TMP/f2-server.log"
+wait_http "$G_URL/healthz" || fail "the budget serve" "healthz 200" "$(cat "$TMP/f2-server.log")"
+pair_device f2tablet "$G_DB" "$G_URL"
+F2_CODE=$PAIR_CODE
+redeem "$G_URL" "$F2_CODE"
+F2_COOKIE=$PAIRED_COOKIE
+
+for i in $(seq 1 100); do
+  status=$(post_json "$G_URL/api/sync" - '{"store":null,"after":0,"ops":[]}')
+  [ "$status" = "401" ] \
+    || fail "cookie-less sync $i" "HTTP 401" "HTTP $status"
+done
+status=$(post_json "$G_URL/api/sync" "$F2_COOKIE" '{"store":null,"after":0,"ops":[]}')
+expect_status "a paired sync after 100 cookie-less requests" 200 "$status"
+
+for i in 1 2 3 4; do
+  status=$(post_json "$G_URL/api/pair" - '{"code":"AAAAA-AAAAA"}')
+  expect_status "guessed code $i before a valid sync" 403 "$status"
+done
+status=$(post_json "$G_URL/api/sync" "$F2_COOKIE" '{"store":null,"after":0,"ops":[]}')
+expect_status "a paired sync after four guessed codes" 200 "$status"
 ok f
 
 # --- g. MCP over stdio -----------------------------------------------------
