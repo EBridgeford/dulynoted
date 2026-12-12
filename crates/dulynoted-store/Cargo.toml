@@ -1,0 +1,26 @@
+[package]
+name = "dulynoted-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+tear-pbt.workspace = true
+serde_json.workspace = true
+# Tests open a raw connection to check the file's pragmas and hash a credential to prove
+# only its digest is on disk.
+rusqlite.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true
