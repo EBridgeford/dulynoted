@@ -79,7 +79,25 @@ in
       defaultText = lib.literalExpression "pkgs.callPackage ./package.nix { }";
       description = ''
         The dulynoted package. It provides both binaries: `dulynoted` (CLI,
-        serve, mcp) and `dulynoted-sync`.
+        serve, mcp) and `dulynoted-sync`. The module does not run this package
+        as it is: `finalPackage` is this one built with the database path
+        compiled in.
+      '';
+    };
+
+    finalPackage = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      default = cfg.package.override { defaultDb = dbPath; };
+      defaultText = lib.literalExpression "config.services.dulynoted.package.override { defaultDb = \"\${config.services.dulynoted.dataDir}/notes.db\"; }";
+      description = ''
+        The one dulynoted build this module installs and runs: `package` with
+        its default database set to `${dbPath}` at compile time.
+        Every dulynoted on the machine is this build, so the units, the user's
+        shell and anything else that runs it (an MCP registration, for one)
+        open the same file with no `--db` and no environment variable. Read
+        only: a second build with another path is what let a shell write a
+        second store.
       '';
     };
 
@@ -245,12 +263,26 @@ in
             services.dulynoted.proxyProtocol must be true exactly when services.dulynoted-tunnel.proxyProtocol is "v1" or "v2": a tunnel that sends the header to a service that does not read it (or the other way round) breaks every visitor connection.
           '';
         }
+        {
+          # True by construction: finalPackage is cfg.package.override { defaultDb = dbPath; }.
+          # It is here so an edit cannot quietly stop passing the path through - a
+          # package that ignores the argument, or a definition of finalPackage that
+          # replaces the default - and leave every binary in the system resolving a
+          # per-user database while the units serve another file.
+          assertion = (cfg.finalPackage.defaultDb or null) == dbPath;
+          message = ''
+            services.dulynoted.finalPackage does not carry the database path: its defaultDb is not ${dbPath}. Every dulynoted on the machine has to be the build whose built-in default is the file the units serve.
+          '';
+        }
       ];
 
-      # The user's shell and the MCP server OpenCode spawns find the database
-      # without repeating --db.
-      environment.systemPackages = [ cfg.package ];
-      environment.variables.DULYNOTED_DB = dbPath;
+      # Nothing in a session environment names the database. Every dulynoted on
+      # this machine - this entry, and both units below - is finalPackage, whose
+      # compiled-in default is dbPath, so the user's shell and an MCP server that
+      # passes no --db open the file the units serve. A variable export could only
+      # repeat that value to the processes that happened to inherit it; a session
+      # started before the last switch would still fall back to a per-user path.
+      environment.systemPackages = [ cfg.finalPackage ];
 
       systemd.tmpfiles.rules = [
         "d ${cfg.dataDir} 0700 ${cfg.user} ${cfg.group} -"
@@ -271,7 +303,7 @@ in
           Group = cfg.group;
           ExecStart = lib.escapeShellArgs (
             [
-              (lib.getExe' cfg.package "dulynoted")
+              (lib.getExe' cfg.finalPackage "dulynoted")
               "--db"
               dbPath
               "--node"
@@ -302,6 +334,16 @@ in
         # Ordering only. Both processes open the same SQLite file, but a sync
         # daemon that fails or restarts must never take the API down with it, so
         # there is no Requires, BindsTo or PartOf in either direction.
+        #
+        # `dulynoted.service` creates the database on its first start and `run`
+        # only opens one that exists, so on the very first boot this unit can
+        # lose the race by a millisecond, exit 1 and be started again 5 s later
+        # (Restart=always in `harden`). That is the intended shape: a failed
+        # start recovers by itself, at most two or three starts fall inside
+        # systemd's default limit window, and the alternative - waiting for the
+        # file with ExecStartPre or ConditionPathExists - would either skip
+        # replication forever on a machine whose service never creates a store
+        # or hide that failure from `systemctl status`.
         after = [
           "network-online.target"
           "dulynoted.service"
@@ -313,7 +355,7 @@ in
           Group = cfg.group;
           ExecStart = lib.escapeShellArgs (
             [
-              (lib.getExe' cfg.package "dulynoted-sync")
+              (lib.getExe' cfg.finalPackage "dulynoted-sync")
               "run"
               "--db"
               dbPath

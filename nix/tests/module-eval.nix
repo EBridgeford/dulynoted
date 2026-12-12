@@ -3,8 +3,9 @@
 # Nothing here builds a system.
 #
 # --argstr variant: "full" (service + tunnel + sync), "service" (service only),
-# "bare" (the module without the tunnel module) and the three that must fail:
-# "nonloopback", "unknown-user" and "mismatch".
+# "bare" (the module without the tunnel module), "datadir" (a data directory
+# other than the default) and the three that must fail: "nonloopback",
+# "unknown-user" and "mismatch".
 { variant ? "full" }:
 
 let
@@ -91,6 +92,15 @@ let
       withTunnelAndSync
       { services.dulynoted.proxyProtocol = false; }
     ];
+    # The same deployment in another data directory: the package the module
+    # builds and runs has to follow it, or a machine that moved its store would
+    # still install a binary pointing at the old path.
+    datadir = [
+      flake.nixosModules.default
+      base
+      (withUser "tester")
+      { services.dulynoted.dataDir = "/srv/notes"; }
+    ];
   };
 
   system = lib.nixosSystem {
@@ -152,8 +162,17 @@ let
 in
 {
   package = toString cfg.services.dulynoted.package;
-  db = cfg.environment.variables.DULYNOTED_DB;
+  # The one package the module installs and runs, and the database path it was
+  # built with.
+  finalPackage = toString cfg.services.dulynoted.finalPackage;
+  finalPackageDefaultDb = cfg.services.dulynoted.finalPackage.defaultDb or null;
   systemPackages = map toString cfg.environment.systemPackages;
+  # Every name an environment variable is exported under. A DULYNOTED_* name
+  # here would be a second way to choose a database, so the check asserts there
+  # is none.
+  variableNames =
+    builtins.attrNames cfg.environment.variables
+    ++ builtins.attrNames cfg.environment.sessionVariables;
   tmpfiles = cfg.systemd.tmpfiles.rules;
   firewallUdpPorts = cfg.networking.firewall.allowedUDPPorts;
   proxyProtocol = cfg.services.dulynoted.proxyProtocol;
