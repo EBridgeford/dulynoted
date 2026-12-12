@@ -76,7 +76,7 @@ curl -s http://127.0.0.1:8788/healthz           # ok
 ./target/debug/dulynoted list                   # id, created, origin, handled, text
 ./target/debug/dulynoted handle <id> --outcome "done"
 ./target/debug/dulynoted pair laptop --url http://127.0.0.1:8788
-# device laptop / expires in 10 minutes / link http://127.0.0.1:8788/#pair=RC1N1-FJ0F4 + QR code
+# device laptop / expires in 10 minutes / link http://127.0.0.1:8788/#pair=XXXXX-XXXXX + QR code
 ```
 
 Open that link in a browser on this machine: the page pairs itself, strips the fragment and says

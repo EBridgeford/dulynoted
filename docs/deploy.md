@@ -79,7 +79,7 @@ plus `import-tree`: `flake.nix` declares the inputs, every `.nix` file under `mo
 flake-parts module, and `modules/flake.nix` turns `config.configurations.nixos.<name>` into
 `flake.nixosConfigurations.<name>`.
 
-1. In `flake.nix`, after the `nix-index-database` input:
+1. In `flake.nix`, next to the other project inputs:
 
    ```nix
    inputs.dulynoted.url = "github:EBridgeford/dulynoted";
@@ -325,7 +325,7 @@ to it through `opencode.settings`, next to `browse`, `crypt` and `whatsup` — n
 opencode.settings.mcp.servers.dulynoted = {
   type = "local";
   command = [
-    (lib.getExe inputs.dulynoted.packages.${pkgs.stdenv.hostPlatform.system}.dulynoted)
+    (lib.getExe' config.services.dulynoted.package "dulynoted")   # the NixOS config's package
     "--db" "/var/lib/dulynoted/notes.db"   # the file the units and the shell open
     "mcp"                                  # triage is the default
   ];
@@ -334,7 +334,7 @@ opencode.settings.mcp.servers.dulynoted = {
 };
 ```
 
-`lib.getExe` names the package this flake builds for the host, so there is no store path to paste.
+`lib.getExe'` names the package the service itself runs, so there is no store path to paste.
 `mcp` alone is the `triage` level: `notes_list`, `notes_get`, `notes_changes`, `notes_stats`,
 `notes_mark_handled`, `notes_unhandle`. That is what an unattended agent should get, and the six
 tools are all [automation.md](automation.md) uses.
