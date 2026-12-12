@@ -234,9 +234,12 @@ dulynoted-tunnel url           # only the https://… line
 curl -s "$(dulynoted-tunnel url)/healthz"   # ok
 ```
 
-If `setup` printed a URL but `status` says the service is not connected, read
-`/var/lib/dulynoted-tunnel/state/opentunnel/dulynoted/daemon.log`. Anything else is passed through
-to the client: `dulynoted-tunnel route list`, `dulynoted-tunnel route remove <name>`.
+If `setup` printed a URL but `status` says the service is not connected, read the unit's warnings
+and errors with `journalctl -u dulynoted-tunnel -n 50 --no-pager` (it runs the client at `warn`, and
+keeps no log file of its own). For a one-off look at the connection events themselves, add
+`Environment=RUST_LOG=info` with `sudo systemctl edit --runtime dulynoted-tunnel` until the next
+restart, which writes the route name and each visitor's address to the journal. Anything else is
+passed through to the client: `dulynoted-tunnel route list`, `dulynoted-tunnel route remove <name>`.
 
 ## 5. Pair the phone
 
@@ -454,7 +457,7 @@ If only code changed, nothing on disk changes: pull, rebuild, done.
 
 | symptom | check |
 | --- | --- |
-| `dulynoted-tunnel status` says not connected, or `setup` printed a URL but nothing answers | `systemctl status dulynoted-tunnel`, then `/var/lib/dulynoted-tunnel/state/opentunnel/dulynoted/daemon.log`; a URL printed before the bridge attached is normal for a few seconds |
+| `dulynoted-tunnel status` says not connected, or `setup` printed a URL but nothing answers | `systemctl status dulynoted-tunnel`, then `journalctl -u dulynoted-tunnel -n 50 --no-pager` for the client's warnings and errors (it runs at `warn`, so connection events are not in it); a URL printed before the bridge attached is normal for a few seconds |
 | `curl https://…/healthz` times out | is `dulynoted.service` up (`systemctl status dulynoted`)? is the route pointing at the address the service binds (`dulynoted-tunnel route list` vs `services.dulynoted.bind`)? |
 | every page load fails while `curl` on loopback works | the tunnel sends a PROXY header: `serve` must have `--proxy-protocol`, and `services.dulynoted.proxyProtocol` must match the tunnel's `proxyProtocol` (the module's assertion enforces it) |
 | the phone page says "Not paired" after installing | pair first, add to the home screen second; otherwise make a new code and type it into the app (step 5) |

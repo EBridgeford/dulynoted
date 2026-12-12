@@ -258,7 +258,15 @@ in
         "dulynoted.service"
       ];
 
-      environment = opentunnelEnv;
+      # At the client's default level (info) every connection event is logged
+      # with the route name and the visitor's address, and this unit's stderr is
+      # the journal, which outlives the 0700 state directory's protection.
+      # Warnings and errors still reach it. The wrapper shares `opentunnelEnv`
+      # but not this, and needs no RUST_LOG: every command but `serve` already
+      # defaults to warn.
+      environment = opentunnelEnv // {
+        RUST_LOG = "warn";
+      };
 
       serviceConfig = {
         Type = "simple";

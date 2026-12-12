@@ -78,6 +78,10 @@ check "the five XDG/HOME variables" \
    and .environment.XDG_CONFIG_HOME == "/var/lib/dulynoted-tunnel/config"
    and .environment.XDG_STATE_HOME == "/var/lib/dulynoted-tunnel/state"
    and .environment.XDG_RUNTIME_DIR == "/run/dulynoted-tunnel"'
+# At the client's own default for `serve` (info) the journal would hold the route
+# name and every visitor's address; the unit pins warn.
+check "RUST_LOG keeps connection events out of the journal" \
+  '.environment.RUST_LOG == "warn"'
 check "ExecStart runs serve for the profile" \
   '.execStart | test("^\"[^\"]*/bin/opentunnel\" \"--profile\" \"dulynoted\" \"serve\"$")'
 check "ExecStart does not take --proxy-protocol" \

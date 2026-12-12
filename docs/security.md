@@ -197,10 +197,18 @@ are not a defence against a process that can already reach the loopback port; th
 - **Nothing is encrypted at rest by the application.** Whatever protects the disk (`amd`'s own
   storage configuration) is what protects the notes if the machine is stolen.
 - The tunnel's identity is in `/var/lib/dulynoted-tunnel` (`0700`, `UMask=0077`): the relay token,
-  the TLS private key, the certificate, the route file, and a daemon log that records route names
-  and visitor addresses. The client re-applies its own permissions on every run.
-- No secret reaches a log. The access log is `METHOD /path status device=<name|-> ip=<addr>`: no
-  query string, no body, no cookie, no code, no note text.
+  the TLS private key, the certificate, and the route file. There is no daemon log: the unit runs
+  `serve` in the foreground, and the client writes one only when it backgrounds itself. The
+  client re-applies its own permissions on every run.
+- **The route name and visitor addresses stay out of the journal.** The tunnel unit sets
+  `RUST_LOG=warn`; at the client's own default for `serve` (info) every connection event is
+  logged with the 16-hex route name and each visitor's address. What does reach the journal is
+  the client's warnings and errors, and those carry an error text (a failed provisioning, a
+  certificate problem, an ended bridge session). The journal does hold visitor addresses from
+  `dulynoted.service`'s access log, `METHOD /path status device=<name|-> ip=<addr>`, where
+  `ip=` is the visitor's address — the one the PROXY header names with `--proxy-protocol`, the
+  dialer's otherwise. That line carries no query string, no body, no cookie, no code, no note
+  text, no route name and no credential.
 
 ## The sync daemon
 
@@ -310,6 +318,7 @@ left without a decision.
 | L3 | low | a 2 MiB body was read before the rate and auth checks | fixed in `f401369`: address-only rate checks run before the body; `tests/http_router.rs::the_general_bucket_covers_every_api_request_first`, `tests/http_server.rs::an_api_request_with_a_huge_declared_body_keeps_the_gate_s_order` |
 | L4 | low | with PROXY on, the client address is whatever the header says | accepted: the unit allows only loopback (`IPAddressAllow = "localhost"`), so only the trusted tunnel dials it; per-address limits are not a defence against a local process |
 | L5 | low | hyper's own 400/431 answers carry no security headers | accepted: bodies are empty, no request text is echoed; stated in "What remains" |
+| L6 | low | the tunnel client logged every connection event, with the route name and each visitor's address, to the journal | fixed: the tunnel unit sets `RUST_LOG=warn`, so only the client's warnings and errors reach the journal; `scripts/tunnel-check.sh` reads that variable out of the unit |
 | I1 | info | DNS rebinding passes the Origin/Host check | accepted: a rebinding page controls both values; the `__Host-` `Secure` `HttpOnly` cookie is the defence, so the check is not the CSRF boundary |
 | I2 | info | the client's `createdMs` was required but ignored | fixed in `62020c7`: kept when plausible, clamped to the server clock; `tests/http_router.rs::a_put_keeps_the_clients_created_time_within_the_servers_clock` |
 | I3 | info | `/sw.js` publishes a 16-hex build hash | accepted: needed for cache busting; no version string, node, store id or secret |
