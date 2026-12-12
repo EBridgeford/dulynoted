@@ -51,10 +51,22 @@ pub struct Op {
 /// An operation that passed every shape check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValidOp {
-    Put { id: String, text: String },
-    Delete { id: String },
-    Handle { id: String, outcome: Option<String> },
-    Unhandle { id: String },
+    Put {
+        id: String,
+        text: String,
+        /// The client's creation time, display metadata only.
+        created_ms: i64,
+    },
+    Delete {
+        id: String,
+    },
+    Handle {
+        id: String,
+        outcome: Option<String>,
+    },
+    Unhandle {
+        id: String,
+    },
 }
 
 impl ValidOp {
@@ -92,13 +104,17 @@ impl Op {
             "put" => {
                 let text = self.text.as_ref().ok_or(Invalid)?;
                 check_text(text)?;
-                self.created_ms.ok_or(Invalid)?;
+                let created_ms = self.created_ms.ok_or(Invalid)?;
+                if created_ms < 0 {
+                    return Err(Invalid);
+                }
                 if self.outcome.is_some() {
                     return Err(Invalid);
                 }
                 Ok(ValidOp::Put {
                     id: self.id.clone(),
                     text: text.clone(),
+                    created_ms,
                 })
             }
             "delete" => {
@@ -230,9 +246,22 @@ pub fn apply_sync(
     let mut results = Vec::with_capacity(ops.len());
     for op in ops {
         let (id, result) = match op {
-            ValidOp::Put { id, text } => (
+            ValidOp::Put {
                 id,
-                match store.put(id, text, now_ms, device, now_ms)? {
+                text,
+                created_ms,
+            } => (
+                id,
+                // A note written offline at 09:00 and sent at 10:00 keeps 09:00 for display.
+                // Ordering and conflict resolution still use only the server's stamps, so a
+                // client clock ahead of ours is pulled back to now.
+                match store.put(
+                    id,
+                    text,
+                    (*created_ms).clamp(0, now_ms.max(0)),
+                    device,
+                    now_ms,
+                )? {
                     Put::Created => "created",
                     Put::Edited => "edited",
                     Put::Unchanged => "unchanged",
@@ -312,7 +341,8 @@ mod tests {
             ops[0],
             ValidOp::Put {
                 id: "n1".to_owned(),
-                text: "hello".to_owned()
+                text: "hello".to_owned(),
+                created_ms: 1,
             }
         );
     }
@@ -339,9 +369,14 @@ mod tests {
                 .validate()
                 .is_err()
         );
-        // put without text or createdMs
+        // put without text or createdMs, or with a createdMs before the epoch
         assert!(
             request(r#"{"after":0,"ops":[{"op":"put","id":"n1","createdMs":1}]}"#)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            request(r#"{"after":0,"ops":[{"op":"put","id":"n1","text":"x","createdMs":-1}]}"#)
                 .validate()
                 .is_err()
         );

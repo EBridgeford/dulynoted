@@ -316,6 +316,9 @@ struct ModelNote {
     origin: String,
 }
 
+/// The createdMs every generated put carries.
+const CREATED_MS: i64 = 123;
+
 #[derive(Clone, Debug)]
 enum ModelOp {
     Put { id: String, text: String },
@@ -337,7 +340,7 @@ impl ModelOp {
     fn to_json(&self) -> serde_json::Value {
         match self {
             ModelOp::Put { id, text } => {
-                json!({"op": "put", "id": id, "text": text, "createdMs": 123})
+                json!({"op": "put", "id": id, "text": text, "createdMs": CREATED_MS})
             }
             ModelOp::Delete { id } => json!({"op": "delete", "id": id}),
             ModelOp::Handle { id, outcome } => match outcome {
@@ -377,7 +380,7 @@ impl ModelOp {
         }
     }
 
-    fn apply(&self, model: &mut BTreeMap<String, ModelNote>, now: i64, device: &str) {
+    fn apply(&self, model: &mut BTreeMap<String, ModelNote>, _now: i64, device: &str) {
         let result = self.predict(model);
         if result != "changed" && result != "created" && result != "edited" && result != "deleted" {
             return;
@@ -386,7 +389,8 @@ impl ModelOp {
         match self {
             ModelOp::Put { text, .. } => {
                 if result == "created" {
-                    entry.created_ms = now;
+                    // The server keeps the client's creation time (clamped to 0..=now).
+                    entry.created_ms = CREATED_MS;
                 }
                 entry.text = text.clone();
                 entry.deleted = false;

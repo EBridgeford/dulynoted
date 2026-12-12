@@ -644,6 +644,64 @@ async fn sync_applies_operations_in_order_and_answers_them() {
 }
 
 #[tokio::test]
+async fn a_put_keeps_the_clients_created_time_within_the_servers_clock() {
+    let fixture = Fixture::new();
+    let good = fixture.cookie("phone");
+    let now = fixture.clock.now();
+    let body = json!({
+        "store": null,
+        "after": 0,
+        "ops": [
+            // Written while the phone was offline an hour ago.
+            {"op": "put", "id": "past", "text": "written offline", "createdMs": now - 3_600_000},
+            // A phone whose clock runs ahead cannot claim a note from the future.
+            {"op": "put", "id": "ahead", "text": "clock ahead", "createdMs": now + 3_600_000},
+            {"op": "put", "id": "epoch", "text": "no clock yet", "createdMs": 0},
+        ],
+    })
+    .to_string();
+    let response = send(&fixture, post("/api/sync", &body, Some(&good))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await["results"][0]["result"], "created");
+
+    {
+        let store = fixture.store();
+        assert_eq!(
+            store.get("past").expect("get").expect("note").created_ms,
+            now - 3_600_000
+        );
+        assert_eq!(
+            store.get("ahead").expect("get").expect("note").created_ms,
+            now
+        );
+        assert_eq!(
+            store.get("epoch").expect("get").expect("note").created_ms,
+            0
+        );
+        // The inbox reads oldest first, so the page's own stamp is what it shows.
+        let listed: Vec<i64> = store
+            .list(dulynoted_store::Status::Unhandled, 10)
+            .expect("list")
+            .into_iter()
+            .map(|note| note.created_ms)
+            .collect();
+        assert_eq!(listed, [0, now - 3_600_000, now]);
+    }
+
+    // A stamp before the epoch is a shape error, and nothing is applied.
+    let bad = json!({
+        "store": null,
+        "after": 0,
+        "ops": [{"op": "put", "id": "backwards", "text": "x", "createdMs": -1}],
+    })
+    .to_string();
+    let response = send(&fixture, post("/api/sync", &bad, Some(&good))).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let backwards = fixture.store().get("backwards").expect("get");
+    assert!(backwards.is_none());
+}
+
+#[tokio::test]
 async fn an_invalid_operation_applies_nothing() {
     let fixture = Fixture::new();
     let good = fixture.cookie("phone");
