@@ -1,11 +1,107 @@
-//! `dulynoted serve`. (Stub: the HTTP unit replaces this file.)
-use std::path::Path;
+//! `dulynoted serve`: the HTTP API, the page and the static assets, on axum over a hand-written
+//! hyper accept loop.
+//!
+//! The service sits behind a public tunnel, so every connection is treated as hostile: the
+//! checks for `/api/*` run in one fixed order (see `gate`), bodies are capped, rates are token
+//! buckets, and every response carries the security headers from `errors`.
+//!
+//! Only a loopback address is accepted. The tunnel terminates TLS on this machine and forwards to
+//! `127.0.0.1`; with `--proxy-protocol` it also prepends the visitor's address, which `proxy`
+//! parses.
+pub mod api;
+pub mod assets;
+pub mod errors;
+pub mod gate;
+pub mod limits;
+pub mod proxy;
+pub mod router;
+pub mod server;
 
+pub use gate::{ApiBody, ClientAddr, Gated};
+pub use router::{AppState, Stores, router};
+pub use server::{Running, ServerConfig, start};
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Serve until SIGINT or SIGTERM. The address must be loopback: the public side is the tunnel.
 pub fn serve(
-    _db: &Path,
-    _node: Option<&str>,
-    _bind: &str,
-    _proxy_protocol: bool,
+    db: &Path,
+    node: Option<&str>,
+    bind: &str,
+    proxy_protocol: bool,
 ) -> Result<(), String> {
-    Err("serve is not built yet".to_owned())
+    let addr: SocketAddr = bind
+        .parse()
+        .map_err(|_| format!("{bind:?} is not an address like 127.0.0.1:8788"))?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "refusing to serve on {}: only a loopback address is allowed",
+            addr.ip()
+        ));
+    }
+    // Open once here so a database that cannot be opened or created fails at startup instead of
+    // on the first visitor's request; the pool keeps that connection for reuse.
+    let stores = Stores::open_file(db, node)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start the runtime: {error}"))?;
+    runtime.block_on(async move {
+        let clock: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(crate::now_ms);
+        let state = AppState::new(stores, clock);
+        let config = ServerConfig::new(addr).with_proxy_protocol(proxy_protocol);
+        let running = start(state, config).await?;
+        eprintln!("dulynoted: serving on http://{}", running.addr());
+        wait_for_stop().await;
+        running.stop().await;
+        Ok(())
+    })
+}
+
+/// Resolve when the service is asked to stop, from either signal.
+async fn wait_for_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                drop(tokio::signal::ctrl_c().await);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        drop(tokio::signal::ctrl_c().await);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_non_loopback_address_is_refused_before_the_database_is_touched() {
+        let missing = Path::new("/nonexistent/dulynoted/never-created.db");
+        let error = serve(missing, None, "0.0.0.0:8788", false).expect_err("refused");
+        assert!(error.contains("loopback"), "{error}");
+        let error = serve(missing, None, "[::]:8788", false).expect_err("refused");
+        assert!(error.contains("loopback"), "{error}");
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn an_unparsable_address_is_refused() {
+        let missing = Path::new("/nonexistent/dulynoted/never-created.db");
+        let error = serve(missing, None, "localhost:8788", false).expect_err("refused");
+        assert!(error.contains("127.0.0.1:8788"), "{error}");
+    }
 }
