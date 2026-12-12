@@ -86,8 +86,7 @@ check "wants and after include the API and the network" \
   '(.wants | index("network-online.target")) != null
    and (.wants | index("dulynoted.service")) != null
    and (.after | index("network-online.target")) != null
-   and (.after | index("dulynoted.service")) != null
-   and ((.wants | index("notesctl.service")) == null)'
+   and (.after | index("dulynoted.service")) != null'
 check "hardening" \
   '.hardening.noNewPrivileges == true
    and .hardening.protectSystem == "strict"

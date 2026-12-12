@@ -47,11 +47,10 @@ fi
 tmp=$(mktemp -d /tmp/dulynoted-nix.XXXXXX) || fail "mktemp"
 trap 'rm -rf "$tmp"' EXIT
 
-# A --version that still prints the placeholder ("not built yet") is accepted
-# while the binaries are stubs; a real one has to name its revision.
+# Both binaries print "dulynoted[-sync] <version> rev=<revision>", the revision baked in
+# by the package build.
 version_ok() {
   case "$1" in
-    *"not built yet"*) return 0 ;;
     "dulynoted "*" rev="*) return 0 ;;
     "dulynoted-sync "*" rev="*) return 0 ;;
   esac

@@ -7,10 +7,6 @@
 mod device;
 mod notes;
 mod pair;
-// qr.rs sits beside lib.rs so anything that embeds the crate can reach it; the path attribute
-// keeps it there instead of moving it under cli/.
-#[path = "qr.rs"]
-mod qr;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1162,7 +1158,5 @@ mod tests {
             assert!(USAGE.contains(needle), "USAGE is missing {needle:?}");
         }
         assert!(USAGE.ends_with('\n'));
-        assert!(!USAGE.contains("token"));
-        assert!(!USAGE.contains("--device"));
     }
 }

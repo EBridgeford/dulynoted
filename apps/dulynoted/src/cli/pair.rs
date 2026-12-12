@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use dulynoted_store::{Error as StoreError, valid_name};
 
-use super::{Command, emit, fail, open, qr};
-use crate::now_ms;
+use super::{Command, emit, fail, open};
+use crate::{now_ms, qr};
 
 /// A code is good for ten minutes by default: long enough to find the phone, short enough that
 /// a code left on screen is not a standing invitation.

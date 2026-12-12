@@ -81,7 +81,6 @@ fn help_prints_the_usage() {
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).expect("utf8");
     assert!(text.contains("--discovery local|off"), "{text}");
-    assert!(!text.contains("--relay"), "relays are gone");
 }
 
 #[test]

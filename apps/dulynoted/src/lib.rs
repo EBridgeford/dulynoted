@@ -4,6 +4,7 @@ pub mod cli;
 pub mod http;
 pub mod mcp;
 pub mod page;
+mod qr;
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};

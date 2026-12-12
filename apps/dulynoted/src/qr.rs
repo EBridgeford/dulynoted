@@ -15,7 +15,7 @@ const QUIET_ZONE: usize = 2;
 /// Render `text` as a QR code whose lines end in `\n`. `ansi` wraps every line in explicit
 /// black-on-white SGR codes so it reads in any terminal theme; without it the blocks are plain
 /// and the caller's colours decide.
-pub fn render(text: &str, ansi: bool) -> Result<String, String> {
+pub(crate) fn render(text: &str, ansi: bool) -> Result<String, String> {
     let code = QrCode::new(text.as_bytes())
         .map_err(|error| format!("cannot make a QR code of that text: {error}"))?;
     Ok(draw(&code, ansi))

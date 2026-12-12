@@ -124,8 +124,9 @@ async fn static_routes_have_the_expected_type_and_body() {
 #[tokio::test]
 async fn unknown_paths_are_404_and_wrong_methods_are_405_with_allow() {
     let fixture = Fixture::new();
-    // The old design's files are gone and must stay unreachable.
-    for path in ["/nope", "/index.html", "/test/fake-server.js", "/api"] {
+    // Anything the router does not serve is 404, whatever it looks like: a missing asset, an
+    // API path without its method, or a prefix with nothing under it.
+    for path in ["/nope", "/app.css", "/api/notes", "/api"] {
         let response = send(&fixture, get(path)).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         assert_security(&response);
@@ -942,8 +943,8 @@ async fn a_device_is_limited_to_240_requests_a_minute() {
 
 #[tokio::test]
 async fn a_pairing_guess_and_a_failed_auth_are_separate_budgets() {
-    // The end-to-end failure: four wrong pair codes used to drain the address's failed-auth
-    // budget, so a correctly paired device was refused with 429.
+    // Pairing guesses and failed authentications are different budgets: a run of wrong codes
+    // from one address must never lock that address's correctly paired device out.
     let fixture = Fixture::new();
     let good = fixture.cookie("tablet");
     for _ in 0..4 {
@@ -1010,7 +1011,7 @@ async fn a_cookie_less_flood_does_not_lock_out_a_paired_device() {
 }
 
 #[tokio::test]
-async fn pair_tokens_are_spent_only_when_a_redeem_fails() {
+async fn pair_attempts_are_spent_only_when_a_redeem_fails() {
     // A correct code still redeems after four wrong guesses from the same address.
     let fixture = Fixture::new();
     for _ in 0..4 {

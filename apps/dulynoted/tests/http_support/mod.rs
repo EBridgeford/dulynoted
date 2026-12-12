@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, Response, StatusCode, header};
+use axum::http::{Method, Request, Response, header};
 use dulynoted::http::{AppState, ClientAddr, Stores, router};
 use dulynoted_store::Store;
 use tower::ServiceExt;
@@ -237,10 +237,6 @@ pub fn header(response: &Response<Body>, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub fn content_type(response: &Response<Body>) -> Option<String> {
-    header(response, "content-type")
-}
-
 pub fn set_cookies(response: &Response<Body>) -> Vec<String> {
     response
         .headers()
@@ -264,8 +260,4 @@ pub fn empty_sync(store: Option<&str>, after: i64) -> String {
         "ops": [],
     })
     .to_string()
-}
-
-pub fn status_of(response: &Response<Body>) -> StatusCode {
-    response.status()
 }

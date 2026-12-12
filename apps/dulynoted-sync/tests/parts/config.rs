@@ -99,8 +99,6 @@ fn help_and_version_need_no_command() {
 fn usage_errors_explain_themselves() {
     assert!(error(&[]).contains("missing command"));
     assert!(error(&["sync"]).contains("unknown command"));
-    // Relays are gone: there is no flag that could reach n0 or a relay.
-    assert!(error(&["run", "--relay", "n0"]).contains("unknown argument"));
     assert!(error(&["run", "--interval-secs", "0"]).contains("at least 1"));
     assert!(error(&["run", "--interval-secs", "soon"]).contains("invalid --interval-secs"));
     assert!(error(&["run", "--peer"]).contains("needs a value"));

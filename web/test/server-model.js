@@ -1,7 +1,7 @@
 /**
- * A small in-memory model of the contract's /api/sync, shared by the property tests, the model test
- * and the fake server. It is not production code: it exists so the page's state machine can be
- * checked against something that numbers changes and pages them.
+ * A small in-memory model of the contract's /api/sync, shared by the property tests and the model
+ * test. It is not production code: it exists so the page's state machine can be checked against
+ * something that numbers changes and pages them.
  */
 
 const ID = /^[A-Za-z0-9._-]{1,128}$/;
@@ -205,14 +205,11 @@ export function createServer({ store = "store-1", device = "phone" } = {}) {
     rebuild,
     device: () => device,
     store: () => storeId,
-    rev: () => rev,
     /** Live notes as the contract's NoteView, newest first. */
     live: () =>
       [...notes.values()]
         .filter((note) => !note.deleted)
         .sort((a, b) => b.createdMs - a.createdMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
         .map(view),
-    /** Every row, tombstones included (used by the fake server's diagnostics). */
-    all: () => [...notes.values()].map(view),
   };
 }

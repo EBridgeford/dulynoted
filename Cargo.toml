@@ -18,12 +18,10 @@ subtle = "2.6.1"
 getrandom = "0.4.4"
 tokio = "1.54.2"
 hyper = { version = "1.13.1", features = ["server", "http1"] }
-hyper-util = { version = "0.1.22", features = ["tokio", "server", "http1", "service"] }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 maud = "0.27.0"
-tower = { version = "0.5.3", features = ["util", "timeout", "limit"] }
-http-body-util = "0.1.5"
-bytes = "1.12.2"
+tower = { version = "0.5.3", features = ["util"] }
 qrcode = { version = "0.15.0", default-features = false }
 iroh = "=1.7.0"
 iroh-mdns-address-lookup = "=0.6.1"
