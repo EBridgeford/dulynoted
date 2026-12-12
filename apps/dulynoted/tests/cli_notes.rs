@@ -4,7 +4,7 @@
 
 mod cli_support;
 
-use cli_support::{TempDir, add, id_from, on_db, on_db_stdin, open};
+use cli_support::{TempDir, add, create_db, id_from, on_db, on_db_stdin, open};
 use dulynoted_store::Note;
 
 fn note_id_from(stdout: &str) -> String {
@@ -252,6 +252,7 @@ fn list_statuses_limits_and_order() {
 
     // An empty database prints nothing at all.
     let empty_dir = TempDir::new("notes-empty");
+    create_db(&empty_dir.db());
     let empty = on_db(&empty_dir.db(), &["list"]);
     assert_eq!(empty.code, 0, "{}", empty.stderr);
     assert!(empty.stdout.is_empty(), "{:?}", empty.stdout);

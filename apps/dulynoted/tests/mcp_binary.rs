@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use dulynoted_store::Store;
 use serde_json::{Value, json};
 
 /// The server/discover line OpenCode 2.5.0 sends first, verbatim.
@@ -17,7 +18,17 @@ const DISCOVER_PROBE: &str = r#"{"jsonrpc":"2.0","id":"server-discover-probe-1",
 /// The tools/list line OpenCode 2.5.0 sends next, verbatim.
 const TOOLS_LIST_PROBE: &str = r#"{"method":"tools/list","jsonrpc":"2.0","id":0,"params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"opencode","version":"2.5.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{},"url":{}},"roots":{},"extensions":{"io.modelcontextprotocol/events":{}}}}}}"#;
 
-/// The nine tool names of the default level, in listing order.
+/// The six tool names of the default (triage) level, in listing order.
+const TRIAGE_NAMES: [&str; 6] = [
+    "notes_list",
+    "notes_get",
+    "notes_changes",
+    "notes_stats",
+    "notes_mark_handled",
+    "notes_unhandle",
+];
+
+/// The nine tool names of the `all` level, in listing order.
 const TOOL_NAMES: [&str; 9] = [
     "notes_list",
     "notes_get",
@@ -67,6 +78,11 @@ impl Drop for Temp {
     }
 }
 
+/// A database the server may open: it never creates one itself.
+fn create_db(db: &Path) {
+    drop(Store::open(db, Some("test-node")).expect("create the database"));
+}
+
 /// The params._meta block a real client sends.
 fn meta() -> Value {
     json!({
@@ -85,11 +101,18 @@ struct Mcp {
 }
 
 impl Mcp {
+    /// Start with the default level.
     fn start(db: &Path) -> Mcp {
+        Mcp::start_with(db, &[])
+    }
+
+    /// Start with extra `mcp` arguments, after `mcp`.
+    fn start_with(db: &Path, extra: &[&str]) -> Mcp {
         let mut child = Command::new(binary())
             .arg("--db")
             .arg(db)
             .arg("mcp")
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -198,7 +221,8 @@ impl Drop for Mcp {
 #[test]
 fn the_mcp_session_answers_the_opencode_probes_and_writes_notes() {
     let temp = Temp::new("session");
-    let mut mcp = Mcp::start(&temp.db());
+    create_db(&temp.db());
+    let mut mcp = Mcp::start_with(&temp.db(), &["--tools", "all"]);
 
     let discover = mcp.ask(DISCOVER_PROBE);
     assert_eq!(discover["id"], "server-discover-probe-1");
@@ -280,6 +304,7 @@ fn the_mcp_session_answers_the_opencode_probes_and_writes_notes() {
 #[test]
 fn blank_lines_answer_nothing_and_eof_exits_zero() {
     let temp = Temp::new("eof");
+    create_db(&temp.db());
     let mut child = Command::new(binary())
         .arg("--db")
         .arg(temp.db())
@@ -315,4 +340,114 @@ fn blank_lines_answer_nothing_and_eof_exits_zero() {
     assert_eq!(answers.len(), 1, "stdout:\n{stdout}");
     assert_eq!(answers[0]["id"], 1);
     assert_eq!(answers[0]["error"]["code"], -32022);
+}
+
+#[test]
+fn the_default_level_is_triage() {
+    let temp = Temp::new("default-level");
+    create_db(&temp.db());
+    let mut mcp = Mcp::start(&temp.db());
+
+    let listed = mcp.request(json!(1), "tools/list", json!({"_meta": meta()}));
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, TRIAGE_NAMES.to_vec());
+
+    // Rewriting and deleting are opt-in: the default level refuses them as unknown.
+    let answer = mcp.request(
+        json!(2),
+        "tools/call",
+        json!({"name": "notes_add", "arguments": {"text": "not allowed"}, "_meta": meta()}),
+    );
+    assert_eq!(answer["error"]["code"], -32602, "{answer}");
+    assert_eq!(answer["error"]["message"], "Unknown tool: notes_add");
+
+    let (status, answers, stderr) = mcp.finish();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(answers, 2);
+}
+
+#[test]
+fn a_missing_database_is_a_refusal_that_creates_nothing() {
+    let temp = Temp::new("missing");
+    let db = temp.db();
+    let mut mcp = Mcp::start(&db);
+
+    let result = mcp.tool(json!(1), "notes_stats", json!({}));
+    assert_eq!(result["isError"], true, "{result}");
+    let sentence = result["content"][0]["text"].as_str().expect("a sentence");
+    let path = db.to_str().unwrap();
+    assert!(
+        sentence.contains(path),
+        "the sentence names the path: {sentence}"
+    );
+    assert!(
+        sentence.contains("does not exist"),
+        "the sentence says what is wrong: {sentence}"
+    );
+    assert!(
+        sentence.contains("dulynoted serve") && sentence.contains("--db"),
+        "the sentence says what to do: {sentence}"
+    );
+
+    let (status, answers, stderr) = mcp.finish();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(answers, 1);
+    assert!(!db.exists(), "the server created {}", db.display());
+}
+
+#[test]
+fn a_line_longer_than_eight_mib_is_one_parse_error_and_the_next_line_still_runs() {
+    const PING: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#;
+    let temp = Temp::new("long-line");
+    create_db(&temp.db());
+    let mut child = Command::new(binary())
+        .arg("--db")
+        .arg(temp.db())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("cannot start dulynoted mcp");
+    {
+        let mut stdin = child.stdin.take().expect("no mcp stdin");
+        // Nine mebibytes without a newline: past the cap, so it is skipped whole.
+        stdin.write_all(&vec![b'x'; 9 << 20]).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        writeln!(stdin, "{PING}").unwrap();
+        stdin.flush().unwrap();
+    }
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .expect("no mcp stdout")
+        .read_to_string(&mut stdout)
+        .unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("no mcp stderr")
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "stderr:\n{stderr}");
+
+    let answers: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 2, "stdout: {stdout:?}");
+    assert_eq!(answers[0]["id"], Value::Null, "{answers:?}");
+    assert_eq!(answers[0]["error"]["code"], -32700, "{answers:?}");
+    assert_eq!(answers[1]["id"], 1, "{answers:?}");
+    assert!(answers[1].get("result").is_some(), "{answers:?}");
 }

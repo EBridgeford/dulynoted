@@ -1091,7 +1091,13 @@ mod tests {
 
     #[test]
     fn mcp_tools_levels() {
-        assert_eq!(parsed(&["mcp"]).command, Command::Mcp { level: Level::All });
+        // Triage by default: reading plus the handled mark, not rewrite and delete.
+        assert_eq!(
+            parsed(&["mcp"]).command,
+            Command::Mcp {
+                level: Level::Triage
+            }
+        );
         assert_eq!(
             parsed(&["mcp", "--tools", "read"]).command,
             Command::Mcp { level: Level::Read }

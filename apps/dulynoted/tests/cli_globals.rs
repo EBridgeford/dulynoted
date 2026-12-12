@@ -208,3 +208,59 @@ fn a_runtime_error_is_one_line_and_leaves_stdout_empty() {
         output.stderr
     );
 }
+
+#[test]
+fn read_and_modify_commands_never_create_a_database() {
+    let dir = TempDir::new("globals-missing");
+    let db = dir.db();
+    let path = db.to_str().unwrap().to_owned();
+    let cases: &[&[&str]] = &[
+        &["list"],
+        &["list", "--json"],
+        &["show", "n1"],
+        &["edit", "n1", "text"],
+        &["delete", "n1"],
+        &["handle", "n1"],
+        &["unhandle", "n1"],
+        &["changes"],
+        &["changes", "--json"],
+        &["stats"],
+        &["stats", "--json"],
+        &["device", "list"],
+        &["device", "revoke", "phone"],
+    ];
+    for args in cases {
+        let output = on_db(&db, args);
+        assert_eq!(output.code, 1, "{args:?}: {}", output.stdout);
+        assert!(output.stdout.is_empty(), "{args:?}: {}", output.stdout);
+        assert_eq!(
+            output.stderr.lines().count(),
+            1,
+            "{args:?}: {}",
+            output.stderr
+        );
+        assert!(
+            output.stderr.contains(&path),
+            "{args:?} does not name the path: {}",
+            output.stderr
+        );
+        assert!(
+            output.stderr.contains("does not exist"),
+            "{args:?}: {}",
+            output.stderr
+        );
+        assert!(
+            output.stderr.contains("nothing was created"),
+            "{args:?}: {}",
+            output.stderr
+        );
+        assert!(!db.exists(), "{args:?} created {}", db.display());
+    }
+
+    // Writing is what creates it, and then the read commands work.
+    let added = on_db(&db, &["add", "first note"]);
+    assert_eq!(added.code, 0, "{}", added.stderr);
+    assert!(db.exists(), "add creates the database");
+    let listed = on_db(&db, &["list", "--json"]);
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+}

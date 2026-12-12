@@ -465,7 +465,8 @@ MCP_IN="$TMP/g-mcp-in.jsonl"
   printf '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"notes_changes","arguments":{"after":"%s"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}\n' "$D_CURSOR"
 } > "$MCP_IN"
 
-"$BIN/dulynoted" --db "$A_DB" mcp < "$MCP_IN" > "$TMP/g-mcp-out.jsonl" 2> "$TMP/g-mcp.err" \
+# Triage is the default level, so writing needs `all`; the session below adds a note.
+"$BIN/dulynoted" --db "$A_DB" mcp --tools all < "$MCP_IN" > "$TMP/g-mcp-out.jsonl" 2> "$TMP/g-mcp.err" \
   || fail "the MCP session" "exit 0" "$(cat "$TMP/g-mcp.err")"
 expect_eq "one JSON line per MCP request" 6 "$(wc -l < "$TMP/g-mcp-out.jsonl" | tr -d ' ')"
 jq_slurp_check "$TMP/g-mcp-out.jsonl" "the MCP answers" '
@@ -569,7 +570,9 @@ ok i
 
 J_DIR="$TMP/j"
 B_DB="$J_DIR/b/notes.db"
-"$BIN/dulynoted" --db "$B_DB" --node boxb stats >/dev/null 2>"$J_DIR/create-b.err" \
+# `pair` is one of the commands that creates a database (reads never do) and it leaves no
+# note behind.
+"$BIN/dulynoted" --db "$B_DB" --node boxb pair seed >/dev/null 2>"$J_DIR/create-b.err" \
   || fail "creating database B" "exit 0" "$(cat "$J_DIR/create-b.err")"
 A_ID=$("$BIN/dulynoted-sync" id --db "$A_DB" 2>"$J_DIR/id-a.err") \
   || fail "dulynoted-sync id (A)" "an endpoint id" "$(cat "$J_DIR/id-a.err")"
@@ -628,7 +631,7 @@ jq_check "$TMP/last.body" "A sees B's edit, add and delete" '
   and (.changes | map(select(.id == "g1"))[0] | .deleted == true)'
 
 C_DB="$J_DIR/c/notes.db"
-"$BIN/dulynoted" --db "$C_DB" --node boxc stats >/dev/null 2>"$J_DIR/create-c.err" \
+"$BIN/dulynoted" --db "$C_DB" --node boxc pair seed >/dev/null 2>"$J_DIR/create-c.err" \
   || fail "creating database C" "exit 0" "$(cat "$J_DIR/create-c.err")"
 C_ID=$("$BIN/dulynoted-sync" id --db "$C_DB") \
   || fail "dulynoted-sync id (C)" "an endpoint id" "failed"

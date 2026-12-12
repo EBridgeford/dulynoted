@@ -3,7 +3,7 @@
 
 mod cli_support;
 
-use cli_support::{Output, TempDir, on_db, on_db_env, open, pair_code};
+use cli_support::{Output, TempDir, create_db, on_db, on_db_env, open, pair_code};
 use dulynoted_store::Paired;
 
 fn redeem(db: &std::path::Path, code: &str) -> Option<Paired> {
@@ -247,6 +247,7 @@ fn the_ttl_is_printed_and_gates_the_code() {
 fn device_list_and_revoke() {
     let dir = TempDir::new("device");
     let db = dir.db();
+    create_db(&db);
 
     let empty = on_db(&db, &["device", "list"]);
     assert_eq!(empty.code, 0, "{}", empty.stderr);
@@ -311,6 +312,9 @@ fn a_bad_url_or_ttl_is_a_usage_error() {
         vec!["pair", "phone", "--ttl-minutes", "0"],
         vec!["pair", "phone", "--ttl-minutes", "61"],
         vec!["pair"],
+        // The two origins this machine writes as are not device names.
+        vec!["pair", "cli"],
+        vec!["pair", "mcp"],
     ] {
         let output = on_db(&db, &args);
         assert_eq!(output.code, 2, "{args:?}: {}", output.stderr);

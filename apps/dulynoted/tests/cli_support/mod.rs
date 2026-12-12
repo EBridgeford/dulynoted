@@ -64,6 +64,19 @@ pub fn on_db_env(db: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     cli_env(&borrowed, env)
 }
 
+/// Create an empty database. `--db` is created by `add`, `pair` and `serve`; `pair` leaves no
+/// note behind, so the store is empty at rev zero.
+pub fn create_db(db: &Path) {
+    let output = on_db(db, &["pair", "seed"]);
+    assert_eq!(
+        output.code,
+        0,
+        "creating {}: {}",
+        db.display(),
+        output.stderr
+    );
+}
+
 /// Add one note and return its id, as `add` does.
 pub fn add(db: &Path, text: &str) -> String {
     let output = on_db(db, &["add", text]);

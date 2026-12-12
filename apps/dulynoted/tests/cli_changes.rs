@@ -3,7 +3,7 @@
 
 mod cli_support;
 
-use cli_support::{TempDir, add, on_db, open};
+use cli_support::{TempDir, add, create_db, on_db, open};
 use dulynoted_store::Note;
 
 fn cursor_of(store: &dulynoted_store::Store) -> String {
@@ -82,6 +82,7 @@ fn changes_after_a_cursor_returns_only_later_rows() {
     // A fresh database has nothing to report and its cursor is store id zero.
     let empty_dir = TempDir::new("changes-empty");
     let empty_db = empty_dir.db();
+    create_db(&empty_db);
     let empty: serde_json::Value =
         serde_json::from_str(&on_db(&empty_db, &["changes", "--json"]).stdout).unwrap();
     assert_eq!(empty["changes"].as_array().unwrap().len(), 0);

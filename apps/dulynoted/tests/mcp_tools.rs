@@ -6,6 +6,7 @@
 
 mod mcp_support;
 
+use dulynoted_store::{Hlc, Note};
 use serde_json::{Value, json};
 
 use dulynoted::mcp::Level;
@@ -81,6 +82,7 @@ fn notes_list_defaults_to_the_oldest_unhandled_notes() {
     assert_eq!(first["editedAt"], "2025-12-12T10:00:00.000Z");
     assert_eq!(first["editedMs"], NOW);
     assert_eq!(first["origin"], "cli");
+    assert_eq!(first["local"], true);
     assert_eq!(first["handled"], false);
     assert_eq!(first["text"], "buy milk");
     assert!(first.get("truncated").is_none(), "{first}");
@@ -669,4 +671,86 @@ fn an_empty_notes_changes_argument_and_a_null_after_start_at_the_beginning() {
             "{arguments}: a null after means the beginning"
         );
     }
+}
+
+/// A row as a peer would send it: stamped by that peer's node, so this database only relays
+/// it. A note this machine wrote is stamped with its own node, and `local` says which.
+fn replicated(id: &str, text: &str, stamp: i64) -> Note {
+    Note {
+        id: id.to_owned(),
+        created_ms: stamp,
+        text: text.to_owned(),
+        deleted: false,
+        origin: "phone".to_owned(),
+        edited_ms: stamp,
+        edit: Hlc::new(stamp, 0, "peer-node"),
+        handled_ms: None,
+        handled_outcome: None,
+        handled: Hlc::new(stamp, 0, "peer-node"),
+    }
+}
+
+#[test]
+fn every_note_view_says_whether_this_machine_made_the_last_write() {
+    let mut backend = seeded();
+    backend
+        .store
+        .merge(&[replicated("r1", "typed on the phone", NOW)], NOW)
+        .expect("merge");
+
+    let listed = list(&mut backend, json!({"status": "all"}));
+    let notes = listed["notes"].as_array().expect("notes");
+    let local = |id: &str| {
+        notes
+            .iter()
+            .find(|note| note["id"] == id)
+            .expect("the note")
+            .clone()
+    };
+    assert_eq!(local("n1")["local"], true, "written through this machine");
+    assert_eq!(local("r1")["local"], false, "arrived by replication");
+
+    // notes_get and notes_changes carry the same flag.
+    assert_eq!(get(&mut backend, "r1")["local"], false);
+    let feed = changes(&mut backend, json!({}));
+    let rows = feed["changes"].as_array().expect("changes");
+    let replicated_row = rows
+        .iter()
+        .find(|row| row["id"] == "r1")
+        .expect("the replicated change");
+    assert_eq!(replicated_row["local"], false);
+    assert_eq!(
+        rows.iter().find(|row| row["id"] == "n1").expect("n1")["local"],
+        true
+    );
+}
+
+#[test]
+fn notes_changes_truncates_long_text_like_notes_list() {
+    let mut backend = Memory::new();
+    let long = "é".repeat(LONG_CHARS);
+    seed(&mut backend, "long", &long, NOW);
+
+    let feed = changes(&mut backend, json!({}));
+    let row = &feed["changes"][0];
+    assert_eq!(row["truncated"], true, "{row}");
+    let text = row["text"].as_str().expect("text");
+    assert_eq!(text.chars().count(), LONG_CHARS - 1);
+    assert_eq!(text, "é".repeat(LONG_CHARS - 1));
+
+    // One short enough to fit is not marked, and notes_get still returns it whole.
+    seed(&mut backend, "short", "buy milk", NOW + MINUTE);
+    let feed = changes(&mut backend, json!({}));
+    let short = feed["changes"]
+        .as_array()
+        .expect("changes")
+        .iter()
+        .find(|row| row["id"] == "short")
+        .expect("the short note")
+        .clone();
+    assert!(short.get("truncated").is_none(), "{short}");
+    assert_eq!(
+        get(&mut backend, "long")["text"].as_str(),
+        Some(long.as_str())
+    );
 }
