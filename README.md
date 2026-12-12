@@ -65,7 +65,7 @@ From a fresh shell in the repo (`~/projects/dulynoted` on `amd`):
 cargo build --locked --workspace
 mkdir -p /tmp/dulynoted-demo
 export DULYNOTED_DB=/tmp/dulynoted-demo/notes.db
-./target/debug/dulynoted serve          # prints: dulynoted: serving on http://127.0.0.1:8788
+./target/debug/dulynoted serve          # prints the no-PROXY notice, then: dulynoted: serving on http://127.0.0.1:8788
 ```
 
 In a second shell, with the same `DULYNOTED_DB`:

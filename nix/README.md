@@ -13,8 +13,11 @@ Agents: read ../AGENTS.md before changing anything in this directory.
   on the tunnel module below. Both units run as `services.dulynoted.user`, the
   login user, because they share one SQLite file with the user's shell and the
   MCP server OpenCode starts. All three units share one hardening set (no core
-  dump, private keyring, protected clock, hostname and kernel log); only the
-  HTTP service also hides other processes (`ProtectProc`, `ProcSubset`).
+  dump, private keyring, no IPC left behind, no setuid/setgid gains, protected
+  clock, hostname and kernel log); only the HTTP service also hides other
+  processes (`ProtectProc`, `ProcSubset`). `SystemCallFilter` and
+  `PrivateUsers` are deliberately not set: they need a real run of iroh and
+  mDNS under the unit to validate.
 - `nix/tunnel-module.nix` — NixOS module `services.dulynoted-tunnel`: one systemd
   unit running `opentunnel serve`, which publishes
   `https://<route>.<id>.opentunnel.xyz` to the loopback HTTP service, plus the

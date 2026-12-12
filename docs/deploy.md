@@ -36,31 +36,34 @@ packages to this flake's build.
 
 ```sh
 cd ~/projects/dulynoted
-orch-build cargo build --locked --workspace
-orch-build cargo fmt --all --check
-orch-build cargo clippy --locked --workspace --all-targets -- -D warnings
-orch-build cargo test --locked --workspace
-scripts/web-test.sh        # WEB_TEST: PASS
-scripts/nix-check.sh       # NIX_CHECK: PASS  (builds both packages, evaluates the module)
-scripts/tunnel-check.sh    # TUNNEL_CHECK: PASS (tunnel module and wrapper, offline)
+scripts/gate.sh --quick    # fmt, clippy, test, web
+scripts/e2e.sh             # the real binaries over loopback
+scripts/browser-e2e.sh     # the real page in headless chromium
+scripts/nix-check.sh       # builds both packages, evaluates the module
+scripts/tunnel-check.sh    # the tunnel module and wrapper, offline
 ```
 
 The final lines on this machine:
 
 ```
-$ orch-build cargo build --locked --workspace
-    Finished `dev` profile [unoptimized] target(s) in 30.24s
-$ scripts/web-test.sh
-PASS test page-sync (web/test/sync.tear.ts) — 50/50 passed, 0 failed (600 steps)
-WEB_TEST: PASS
+$ scripts/gate.sh --quick
+fmt: PASS
+clippy: PASS
+test: PASS
+web: PASS
+GATE: PASS
+$ scripts/e2e.sh
+E2E: PASS wall=3s
+$ scripts/browser-e2e.sh
+BROWSER_E2E: PASS
 $ scripts/nix-check.sh
 NIX_CHECK: PASS
 $ scripts/tunnel-check.sh
 TUNNEL_CHECK: PASS
 ```
 
-`scripts/gate.sh` runs all of this plus the loopback end-to-end script and the browser run in one
-go — see [../README.md](../README.md) for the stage table. The web stage needs the network once
+`scripts/gate.sh` runs every stage — fmt, clippy, test, web, e2e, browser, nix and tunnel — and
+`--quick` runs the first four; see [../README.md](../README.md) for the stage table. The web stage needs the network once
 (`bun install` of `@anomaly/tear`); everything else is offline.
 
 A flake only sees files git tracks, so commit before building the package: an untracked file is
@@ -299,8 +302,7 @@ The file builds `~/.config/opencode/opencode.json` by folding over a list that a
     command = [
       "/nix/store/<hash>-dulynoted-0.1.0/bin/dulynoted"   # this flake's package
       "--db" "/var/lib/dulynoted/notes.db"                # explicit; see below
-      "mcp"
-      "--tools" "triage"                                  # read + mark handled; no add, edit or delete
+      "mcp"                                               # triage is the default
     ];
     cwd = config.home.homeDirectory;
     pool = true;
@@ -309,10 +311,20 @@ The file builds `~/.config/opencode/opencode.json` by folding over a list that a
 ```
 
 The store path comes from `nix build .#dulynoted --print-out-paths` in this repo, or from
-`lib.getExe` on the flake's package output. `--tools triage` is the level an agent that only
-triages needs: `notes_list`, `notes_get`, `notes_changes`, `notes_stats`,
-`notes_mark_handled`, `notes_unhandle`. Use `--tools all` only if the agent should also be able to
-write and delete notes.
+`lib.getExe` on the flake's package output. `mcp` alone is the `triage` level: `notes_list`,
+`notes_get`, `notes_changes`, `notes_stats`, `notes_mark_handled`, `notes_unhandle`. That is
+what an unattended agent should get, and the six tools are all [automation.md](automation.md) uses.
+
+An interactive session that should also write passes `--tools all`, which adds `notes_add`,
+`notes_edit` and `notes_delete`:
+
+```nix
+      "mcp" "--tools" "all"
+```
+
+If you register `all` for an automation, deny the three write tools in the OpenCode permission
+rules so an injected note cannot use them; [automation.md](automation.md) has the block that
+denies `dulynoted_notes_add`, `dulynoted_notes_edit` and `dulynoted_notes_delete`.
 
 The `--db` flag is passed explicitly on purpose: the module sets
 `environment.variables.DULYNOTED_DB`, which is a system-environment variable, and whether a
@@ -362,6 +374,12 @@ The same two commands, with loopback addresses and `--discovery off`, moved a no
 databases here (`peer=… pulled=1 pushed=1 cursor=1`); the unit's exact argv was not run against a
 second machine. Both `run` and `once` bind a socket of their own, so a `once` on the machine that
 already runs the unit needs a different port (47812 above) or it fails to bind.
+
+`once` exits 0 only when every configured peer synced; a peer that failed, or that was skipped as
+undialable under the chosen discovery, makes it exit 1. A row stamped more than a day in the
+future, or a created/edited/handled time before the epoch, fails that session instead of moving
+this machine's clock; a machine whose clock is more than a day ahead cannot sync until its clock
+is fixed.
 
 Firewall: **47810/udp in** on every machine that accepts, and **5353/udp in and out** for mDNS when
 `discovery = "local"`. No TCP port and no DNS: relays are disabled and nothing reaches a public
@@ -415,10 +433,14 @@ If only code changed, nothing on disk changes: pull, rebuild, done.
 | `curl https://…/healthz` times out | is `dulynoted.service` up (`systemctl status dulynoted`)? is the route pointing at the address the service binds (`dulynoted-tunnel route list` vs `services.dulynoted.bind`)? |
 | every page load fails while `curl` on loopback works | the tunnel sends a PROXY header: `serve` must have `--proxy-protocol`, and `services.dulynoted.proxyProtocol` must match the tunnel's `proxyProtocol` (the module's assertion enforces it) |
 | the phone page says "Not paired" after installing | pair first, add to the home screen second; otherwise make a new code and type it into the app (step 5) |
-| `pair` answers 429, or the CLI prints a rate error | pairing is limited to 5 attempts a minute per visiting address and 20 a minute in total; wait for `Retry-After` |
+| `pair` answers 429, or the CLI prints a rate error | pairing is limited to 5 attempts a minute per visiting address and 60 a minute in total, spent only when a redeem fails; wait for `Retry-After` |
+| a request answers 503 `{"error":"too many connections"}` | with `--proxy-protocol` one address holds at most 16 connections (256 overall); wait `Retry-After: 5`. Over the tunnel this is a stuck or reloading client, not the phone's normal load |
+| a sync answers 507 `{"error":"store full"}` | the store holds 50 000 note rows, tombstones included, and the batch was refused whole. Deleting notes does not free rows (a delete is a tombstone); recreating the store is the only way down |
+| a peer's sync is refused with `a peer's timestamp is more than a day after this machine's clock` (or `before the epoch`) | that peer's rows carry a stamp outside the believable window, so the whole batch was refused; fix the clock on the machine that is ahead. A machine whose clock is more than a day ahead cannot sync until its clock is fixed |
 | the CLI prints `a device named … is already paired` | that name still has a device; use a new name or `dulynoted device revoke <name>` |
 | a device is missing from `device list` | it was revoked, or its code was never redeemed (a code that is only printed pairs nothing) |
 | `mcp` tools are missing in OpenCode | `--tools` level in the command; `opencode mcp list`; a tool above the level is not listed and answers `-32602` |
 | the sync daemon cannot find `amd` | both units running, `--peer` on both sides, UDP 47810 allowed in, 5353 allowed in and out for `--discovery local`; a peer with no address is skipped with one line under `--discovery off` |
 | a note is missing on another machine | it syncs within `--interval-secs` (60 s) of being written; `dulynoted changes` on both shows whether the row ever existed; a deleted note is a tombstone and is expected to be absent from `list` |
+| `dulynoted: …: the database file does not exist (nothing was created)` | the command reads an existing store and `--db` (or `$DULYNOTED_DB`) points at a path that does not exist. Only `add`, `pair` and `serve` create a database; start the service or point `--db` at the real file |
 | `dulynoted: …: the database belongs to node "amd", not "other"` | the file was created with a different `--node`; use the name the module uses (`services.dulynoted.node`, the hostname by default), or recreate the database |

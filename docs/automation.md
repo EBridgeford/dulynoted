@@ -11,14 +11,15 @@ describes what it replaces rather than a second thing to run.
 
 ## What it needs first
 
-1. The MCP server registered with the triage level — [deploy.md](deploy.md) step 7 — as
-   `dulynoted mcp --tools triage`. That level lists and calls exactly the six tools this job uses:
+1. The MCP server registered at the triage level — [deploy.md](deploy.md) step 7 — as
+   `dulynoted mcp` (`triage` is the default; `--tools triage` says it explicitly). That level
+   lists and calls exactly the six tools this job uses:
 
    | tool | what it does |
    | --- | --- |
    | `notes_list` | the inbox, oldest first; each note's text is cut at 4000 characters with `truncated: true` when it was longer |
    | `notes_get` | one note in full |
-   | `notes_changes` | what changed after a cursor, for a run that keeps one |
+   | `notes_changes` | what changed after a cursor, for a run that keeps one; each text is cut at 4000 characters with `truncated: true`, like `notes_list` |
    | `notes_stats` | counts and the current cursor |
    | `notes_mark_handled` | mark handled with a one-line outcome; an already handled note answers `changed: false` and keeps its first outcome |
    | `notes_unhandle` | put one back in the inbox |
@@ -72,9 +73,9 @@ its current state and reports deletes as tombstones. For one to-do inbox an hour
 ## The tool level, and the permissions that keep it read-only
 
 The job needs **triage**, not `all`: it reads, and it marks notes handled. It must not be able to
-add, edit or delete a note, so `--tools triage` is the first and strongest limit — `notes_add`,
-`notes_edit` and `notes_delete` are not listed by that server and answer `-32602` if something
-asks for them anyway.
+add, edit or delete a note, so the triage level (the default, no flag needed) is the first and
+strongest limit — `notes_add`, `notes_edit` and `notes_delete` are not listed by that server and
+answer `-32602` if something asks for them anyway.
 
 Unattended runs cannot ask for permission: a request that would prompt is refused
 (`Permission/Unattended`), and `ask` is what an unmatched rule does. So the OpenCode permission

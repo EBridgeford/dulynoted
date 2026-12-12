@@ -32,8 +32,8 @@ checks both sides against each other.
 { core: { store, cursor, device, notes: { id: NoteView }, queue: Op[] }, draft: string }
 ```
 
-`Op` is the wire op from the contract: `put`, `delete`, `handle`, `unhandle`. There is no version field
-and no migration: if the shape changes, the record is thrown away and the page starts empty.
+`Op` is the wire op from the contract: `put`, `delete`, `handle`, `unhandle`. There is no version field:
+if the shape changes, the record is thrown away and the page starts empty.
 
 ## Tests
 
