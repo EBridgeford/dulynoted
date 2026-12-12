@@ -57,7 +57,10 @@ esac
 echo "package: $pkg ($version)"
 
 echo "== module evaluation"
-eval_json=$(nix eval --impure --json -f nix/tests/tunnel-eval.nix 2>"$tmp/eval.log") \
+# The stub path is only a string to the eval: the gate writes the script it
+# points at below, and a second ctl is built from the module's own mkCtl with it.
+eval_json=$(nix eval --impure --json -f nix/tests/tunnel-eval.nix \
+  --apply "f: f { stub = \"$tmp/stub\"; }" 2>"$tmp/eval.log") \
   || { cat "$tmp/eval.log" >&2; fail "the module did not evaluate"; }
 
 check() {
@@ -93,9 +96,18 @@ check "hardening" \
    and .hardening.privateDevices == true
    and .hardening.lockPersonality == true
    and .hardening.restrictNamespaces == true
+   and .hardening.restrictSUIDSGID == true
+   and .hardening.limitCORE == 0
+   and .hardening.protectClock == true
+   and .hardening.protectHostname == true
+   and .hardening.protectKernelLogs == true
+   and .hardening.keyringMode == "private"
+   and .hardening.removeIPC == true
    and (.hardening.restrictAddressFamilies | sort) == ["AF_INET", "AF_INET6", "AF_UNIX"]
    and .hardening.umask == "0077"
    and .hardening.restart == "always"'
+check "the tunnel keeps all of /proc" \
+  '.hardening.protectProc == null and .hardening.procSubset == null'
 check "wrapper is a store path" '.wrapper | test("^/nix/store/[a-z0-9]+-dulynoted-tunnel$")'
 check "plain variant keeps the same ExecStart" '.plainExecStart == .execStart'
 
@@ -103,7 +115,8 @@ echo "== generated scripts"
 seed_drv=$(printf '%s' "$eval_json" | jq_ -r .execStartPreDrv)
 wrapper_drv=$(printf '%s' "$eval_json" | jq_ -r .wrapperDrv)
 plain_seed_drv=$(printf '%s' "$eval_json" | jq_ -r .plainExecStartPreDrv)
-for drv in "$seed_drv" "$wrapper_drv" "$plain_seed_drv"; do
+stub_ctl_drv=$(printf '%s' "$eval_json" | jq_ -r .stubCtlDrv)
+for drv in "$seed_drv" "$wrapper_drv" "$plain_seed_drv" "$stub_ctl_drv"; do
   build nix-store --realise "$drv" >/dev/null 2>"$tmp/realise.log" \
     || { cat "$tmp/realise.log" >&2; fail "could not build $drv"; }
 done
@@ -122,6 +135,20 @@ grep -q 'bin/id' "$wrapper" || fail "the wrapper has no user guard"
 grep -q 'systemctl is-active' "$wrapper" || fail "the wrapper has no unit guard"
 grep -q '^unset DBUS_SESSION_BUS_ADDRESS$' "$wrapper" || fail "the wrapper keeps the user bus"
 grep -q 'XDG_RUNTIME_DIR=/run/dulynoted-tunnel' "$wrapper" || fail "the wrapper exports the unit's runtime dir"
+
+# The shipped ctl runs the package's binary and nothing else: no environment
+# variable may choose the program a shipped tool executes.
+if grep -q 'DULYNOTED_TUNNEL_OPENTUNNEL' "$ctl"; then
+  fail "the shipped ctl script reads an environment override for the binary"
+fi
+grep -qF "$pkg/bin/opentunnel" "$ctl" || fail "the shipped ctl script does not run $pkg/bin/opentunnel"
+
+stub_ctl=$(printf '%s' "$eval_json" | jq_ -r .stubCtl)
+[ -x "$stub_ctl" ] || fail "the stub ctl script is not executable"
+case "$(cat "$stub_ctl")" in
+  *"$tmp/stub"*) ;;
+  *) fail "the stub ctl script does not run $tmp/stub" ;;
+esac
 
 echo "== seeded route"
 XDG_CONFIG_HOME="$tmp/config" "$seed" || fail "the seed script failed"
@@ -225,8 +252,8 @@ STUB
 chmod +x "$tmp/stub"
 stub_log="$tmp/stub.log"
 stub_route="0123456789abcdef.abcdefghijkl.opentunnel.xyz  →  127.0.0.1:8788 (proxy protocol v2)"
-setup_out=$(env DULYNOTED_TUNNEL_OPENTUNNEL="$tmp/stub" STUB_LOG="$stub_log" STUB_ROUTE="$stub_route" \
-  "$ctl" setup 2>&1) || fail "setup failed against the stub"
+setup_out=$(env STUB_LOG="$stub_log" STUB_ROUTE="$stub_route" \
+  "$stub_ctl" setup 2>&1) || fail "setup failed against the stub"
 last_line=$(printf '%s\n' "$setup_out" | tail -n 1)
 [ "$last_line" = "https://0123456789abcdef.abcdefghijkl.opentunnel.xyz" ] \
   || fail "setup's last line was '$last_line'"

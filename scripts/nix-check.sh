@@ -159,6 +159,13 @@ hardening_filter='.hardening.noNewPrivileges == true
   and .hardening.lockPersonality == true
   and .hardening.memoryDenyWriteExecute == true
   and .hardening.restrictRealtime == true
+  and .hardening.restrictSUIDSGID == true
+  and .hardening.limitCORE == 0
+  and .hardening.protectClock == true
+  and .hardening.protectHostname == true
+  and .hardening.protectKernelLogs == true
+  and .hardening.keyringMode == "private"
+  and .hardening.removeIPC == true
   and .hardening.systemCallArchitectures == "native"
   and .hardening.capabilityBoundingSet == []
   and .hardening.umask == "0077"
@@ -167,6 +174,10 @@ hardening_filter='.hardening.noNewPrivileges == true
   and .hardening.restartSec == 5'
 check "service hardening" ".service | $hardening_filter"
 check "sync hardening" ".sync | $hardening_filter"
+check "the service sees only its own processes" \
+  '.service.hardening.protectProc == "invisible" and .service.hardening.procSubset == "pid"'
+check "the sync daemon keeps all of /proc" \
+  '.sync.hardening.protectProc == null and .sync.hardening.procSubset == null'
 check "the service denies every address but loopback" \
   '.service.hardening.ipAddressDeny == "any" and .service.hardening.ipAddressAllow == "localhost"'
 check "the sync daemon keeps its LAN access" \

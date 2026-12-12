@@ -67,66 +67,72 @@ let
   # real system (the user, the unit state) stay in the wrapper below, so this part
   # is a plain script with no systemd dependency and the gate can exercise it with
   # its own XDG_* environment.
-  tunnelCtl = pkgs.writeShellScript "dulynoted-tunnel-ctl" ''
-    set -eu
-    # Test hook only: the gate points this at a stub to check the argv that gets
-    # built. The module never sets it, so a real run always uses the pin.
-    opentunnel="''${DULYNOTED_TUNNEL_OPENTUNNEL:-${cfg.package}/bin/opentunnel}"
-    profile=${lib.escapeShellArg cfg.profile}
-    localTarget=${lib.escapeShellArg cfg.localTarget}
-    proxyProtocol=${lib.escapeShellArg (if cfg.proxyProtocol == null then "" else cfg.proxyProtocol)}
+  #
+  # The binary is baked in when the script is built and never read from the
+  # environment: the shipped wrapper always runs the pinned package, and the gate
+  # builds the same script against a stub path instead.
+  mkCtl =
+    opentunnelBin:
+    pkgs.writeShellScript "dulynoted-tunnel-ctl" ''
+      set -eu
+      opentunnel=${lib.escapeShellArg opentunnelBin}
+      profile=${lib.escapeShellArg cfg.profile}
+      localTarget=${lib.escapeShellArg cfg.localTarget}
+      proxyProtocol=${lib.escapeShellArg (if cfg.proxyProtocol == null then "" else cfg.proxyProtocol)}
 
-    usage() {
-      echo "usage: dulynoted-tunnel setup|url|status|<opentunnel arguments>" >&2
-      exit 2
-    }
+      usage() {
+        echo "usage: dulynoted-tunnel setup|url|status|<opentunnel arguments>" >&2
+        exit 2
+      }
 
-    # `route list` prints "<route>.<hostname>  →  <target>" per route; without a
-    # tunnel the left side is the bare route name, which has no dot.
-    printUrl() {
-      line=$(
-        "$opentunnel" --profile "$profile" route list |
-          ${pkgs.gnugrep}/bin/grep -F -- "→  $localTarget" |
-          ${pkgs.coreutils}/bin/head -n 1
-      ) || true
-      if [ -z "$line" ]; then
-        echo "dulynoted-tunnel: no route for $localTarget in profile $profile; run: dulynoted-tunnel setup" >&2
-        exit 1
-      fi
-      public=''${line%%[[:space:]]*}
-      case "$public" in
-        *.*) printf 'https://%s\n' "$public" ;;
-        *)
-          echo "dulynoted-tunnel: profile $profile has no tunnel yet; run: dulynoted-tunnel setup" >&2
+      # `route list` prints "<route>.<hostname>  →  <target>" per route; without a
+      # tunnel the left side is the bare route name, which has no dot.
+      printUrl() {
+        line=$(
+          "$opentunnel" --profile "$profile" route list |
+            ${pkgs.gnugrep}/bin/grep -F -- "→  $localTarget" |
+            ${pkgs.coreutils}/bin/head -n 1
+        ) || true
+        if [ -z "$line" ]; then
+          echo "dulynoted-tunnel: no route for $localTarget in profile $profile; run: dulynoted-tunnel setup" >&2
           exit 1
-          ;;
-      esac
-    }
-
-    case "''${1-}" in
-      setup)
-        if [ "$#" -ne 1 ]; then usage; fi
-        # Idempotent: with the seeded route already pointing at localTarget this
-        # changes nothing, and the client prints the public URL either way.
-        if [ -n "$proxyProtocol" ]; then
-          "$opentunnel" --profile "$profile" route add "$localTarget" --proxy-protocol "$proxyProtocol"
-        else
-          "$opentunnel" --profile "$profile" route add "$localTarget"
         fi
-        printUrl
-        ;;
-      url) printUrl ;;
-      status) exec "$opentunnel" --profile "$profile" status ;;
-      help|--help|-h)
-        echo "usage: dulynoted-tunnel setup|url|status|<opentunnel arguments>"
-        echo "  setup    create the tunnel if needed and print its public URL"
-        echo "  url      print only that URL"
-        echo "  status   show the tunnel, its routes and its connection"
-        echo "  anything else is passed to: opentunnel --profile $profile <arguments>"
-        ;;
-      *) exec "$opentunnel" --profile "$profile" "$@" ;;
-    esac
+        public=''${line%%[[:space:]]*}
+        case "$public" in
+          *.*) printf 'https://%s\n' "$public" ;;
+          *)
+            echo "dulynoted-tunnel: profile $profile has no tunnel yet; run: dulynoted-tunnel setup" >&2
+            exit 1
+            ;;
+        esac
+      }
+
+      case "''${1-}" in
+        setup)
+          if [ "$#" -ne 1 ]; then usage; fi
+          # Idempotent: with the seeded route already pointing at localTarget this
+          # changes nothing, and the client prints the public URL either way.
+          if [ -n "$proxyProtocol" ]; then
+            "$opentunnel" --profile "$profile" route add "$localTarget" --proxy-protocol "$proxyProtocol"
+          else
+            "$opentunnel" --profile "$profile" route add "$localTarget"
+          fi
+          printUrl
+          ;;
+        url) printUrl ;;
+        status) exec "$opentunnel" --profile "$profile" status ;;
+        help|--help|-h)
+          echo "usage: dulynoted-tunnel setup|url|status|<opentunnel arguments>"
+          echo "  setup    create the tunnel if needed and print its public URL"
+          echo "  url      print only that URL"
+          echo "  status   show the tunnel, its routes and its connection"
+          echo "  anything else is passed to: opentunnel --profile $profile <arguments>"
+          ;;
+        *) exec "$opentunnel" --profile "$profile" "$@" ;;
+      esac
   '';
+
+  tunnelCtl = mkCtl "${cfg.package}/bin/opentunnel";
 
   wrapper = pkgs.writeShellScriptBin "dulynoted-tunnel" ''
     set -eu
@@ -213,6 +219,17 @@ in
       '';
     };
 
+    # The control script as a function of the opentunnel binary it runs. The
+    # shipped wrapper pins `package`; the gate builds a second script from this
+    # same function with a stub path, so no environment variable ever selects the
+    # program a shipped tool executes.
+    mkCtl = lib.mkOption {
+      type = lib.types.raw;
+      internal = true;
+      readOnly = true;
+      description = "Builds the `dulynoted-tunnel` control script for a given opentunnel binary path.";
+    };
+
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -226,6 +243,8 @@ in
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ wrapper ];
+
+    services.dulynoted-tunnel.mkCtl = mkCtl;
 
     systemd.services.dulynoted-tunnel = {
       description = "OpenTunnel client for dulynoted (public HTTPS route)";
@@ -283,6 +302,15 @@ in
         ];
         RestrictNamespaces = true;
         LockPersonality = true;
+        RestrictSUIDSGID = true;
+        # A crash must not dump the tunnel key, certificate or visitor traffic
+        # into systemd-coredump, which lives outside the 0700 state directory.
+        LimitCORE = 0;
+        ProtectClock = true;
+        ProtectHostname = true;
+        ProtectKernelLogs = true;
+        KeyringMode = "private";
+        RemoveIPC = true;
       };
     };
   };

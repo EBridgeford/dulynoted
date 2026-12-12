@@ -12,7 +12,9 @@ Agents: read ../AGENTS.md before changing anything in this directory.
   firewall ports for sync and mDNS, and `tunnel.enable`, one switch that turns
   on the tunnel module below. Both units run as `services.dulynoted.user`, the
   login user, because they share one SQLite file with the user's shell and the
-  MCP server OpenCode starts.
+  MCP server OpenCode starts. All three units share one hardening set (no core
+  dump, private keyring, protected clock, hostname and kernel log); only the
+  HTTP service also hides other processes (`ProtectProc`, `ProcSubset`).
 - `nix/tunnel-module.nix` — NixOS module `services.dulynoted-tunnel`: one systemd
   unit running `opentunnel serve`, which publishes
   `https://<route>.<id>.opentunnel.xyz` to the loopback HTTP service, plus the
@@ -29,6 +31,10 @@ Agents: read ../AGENTS.md before changing anything in this directory.
   the generated units and firewall rules from it.
 - `nix/tests/tunnel-eval.nix` — the tunnel module evaluated in a minimal system;
   `scripts/tunnel-check.sh` reads the generated unit and script paths from it.
+  It also builds a second copy of the control script with a stub binary through
+  the module's internal `services.dulynoted-tunnel.mkCtl` (a function of the
+  opentunnel path), so the wrapper the gate ships never reads an environment
+  variable for the program it runs.
 - `scripts/nix-check.sh` — the offline gate for the flake, the package and the
   modules: builds both package outputs, checks the binaries and their linkage,
   evaluates the module variants and checks the flake. It never touches the

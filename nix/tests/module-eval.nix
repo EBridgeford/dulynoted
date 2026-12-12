@@ -117,6 +117,16 @@ let
     lockPersonality = s.serviceConfig.LockPersonality;
     memoryDenyWriteExecute = s.serviceConfig.MemoryDenyWriteExecute;
     restrictRealtime = s.serviceConfig.RestrictRealtime;
+    restrictSUIDSGID = s.serviceConfig.RestrictSUIDSGID;
+    limitCORE = s.serviceConfig.LimitCORE;
+    protectClock = s.serviceConfig.ProtectClock;
+    protectHostname = s.serviceConfig.ProtectHostname;
+    protectKernelLogs = s.serviceConfig.ProtectKernelLogs;
+    keyringMode = s.serviceConfig.KeyringMode;
+    removeIPC = s.serviceConfig.RemoveIPC;
+    # Only the service sets these; the sync daemon and the tunnel must not.
+    protectProc = s.serviceConfig.ProtectProc or null;
+    procSubset = s.serviceConfig.ProcSubset or null;
     systemCallArchitectures = s.serviceConfig.SystemCallArchitectures;
     capabilityBoundingSet = s.serviceConfig.CapabilityBoundingSet;
     umask = s.serviceConfig.UMask;

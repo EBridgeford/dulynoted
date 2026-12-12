@@ -52,7 +52,16 @@ let
     LockPersonality = true;
     MemoryDenyWriteExecute = true;
     RestrictRealtime = true;
+    RestrictSUIDSGID = true;
     SystemCallArchitectures = "native";
+    # A crash must not dump note plaintext, cookies or an in-flight credential
+    # into systemd-coredump, which lives outside the 0600 database.
+    LimitCORE = 0;
+    ProtectClock = true;
+    ProtectHostname = true;
+    ProtectKernelLogs = true;
+    KeyringMode = "private";
+    RemoveIPC = true;
     CapabilityBoundingSet = [ ];
     UMask = "0077";
     ReadWritePaths = [ cfg.dataDir ];
@@ -278,6 +287,11 @@ in
           # same host, so nothing else may connect.
           IPAddressDeny = "any";
           IPAddressAllow = "localhost";
+
+          # Only this unit can hide other processes: it never looks at them.
+          # The sync daemon needs the interface list for mDNS, so it stays out.
+          ProtectProc = "invisible";
+          ProcSubset = "pid";
         };
       };
 
