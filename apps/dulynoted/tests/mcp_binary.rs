@@ -3,10 +3,6 @@
 //! The MCP server as the client really starts it: the two lines OpenCode 2.5.0 sends, then a
 //! tool session, all over pipes to the real binary. Nothing but protocol JSON may reach
 //! stdout, and stderr must stay empty.
-//!
-//! Ignored for now: main.rs sends every command to cli::main, which is still a stub, so
-//! "dulynoted mcp" does not start the server yet. Remove the #[ignore] here once the CLI
-//! unit dispatches mcp.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -200,7 +196,6 @@ impl Drop for Mcp {
 }
 
 #[test]
-#[ignore = "main.rs does not dispatch the mcp command until the CLI unit lands"]
 fn the_mcp_session_answers_the_opencode_probes_and_writes_notes() {
     let temp = Temp::new("session");
     let mut mcp = Mcp::start(&temp.db());
@@ -283,7 +278,6 @@ fn the_mcp_session_answers_the_opencode_probes_and_writes_notes() {
 }
 
 #[test]
-#[ignore = "main.rs does not dispatch the mcp command until the CLI unit lands"]
 fn blank_lines_answer_nothing_and_eof_exits_zero() {
     let temp = Temp::new("eof");
     let mut child = Command::new(binary())
