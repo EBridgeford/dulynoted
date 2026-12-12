@@ -1,0 +1,424 @@
+# Build, deploy and run on amd
+
+Every command below was run on `amd` from a fresh shell in the repo unless it is in a block titled
+**You run this**. Those blocks need the machine owner: they rebuild the system, create the public
+tunnel, touch a phone, register an MCP server or create an automation, and no agent may run them.
+They are marked with what they do; they were **not** run while writing this page.
+
+## 0. What you end up with
+
+Three units, one of them optional:
+
+| unit | what it runs | listener |
+| --- | --- | --- |
+| `dulynoted.service` | `dulynoted --db /var/lib/dulynoted/notes.db --node amd serve --bind 127.0.0.1:8788 --proxy-protocol` | loopback TCP 8788 |
+| `dulynoted-tunnel.service` | `opentunnel --profile dulynoted serve` | outbound TLS to the relay; loopback in |
+| `dulynoted-sync.service` (optional) | `dulynoted-sync run --db /var/lib/dulynoted/notes.db --node amd --peer … --bind 0.0.0.0:47810 --discovery local --interval-secs 60` | UDP 47810, plus mDNS 5353 |
+
+Data:
+
+- `/var/lib/dulynoted/notes.db` — the store, mode `0600` in a `0700` directory owned by the user
+  the units run as (the module's `dataDir`, created by tmpfiles). `sync.key` sits beside it once
+  the sync daemon has run.
+- `/var/lib/dulynoted-tunnel/` — the tunnel's identity: relay token, TLS private key, certificate,
+  the seeded route file, logs. `0700`, same user, never in the Nix store.
+- `/run/dulynoted-tunnel/` — the client's control socket and lock, created per boot.
+
+The public address is `https://<route>.<id>.opentunnel.xyz`; it exists after step 4. Everything
+listens on loopback and is reached through that address, or through `/var/lib/dulynoted` directly
+on this machine.
+
+The module is `nix/module.nix` (service and sync) and `nix/tunnel-module.nix` (the tunnel and the
+`dulynoted-tunnel` wrapper); `flake.nix` exports both as one `nixosModules.default` and pins the
+packages to this flake's build.
+
+## 1. Build and test from the repo
+
+```sh
+cd ~/projects/dulynoted
+orch-build cargo build --locked --workspace
+orch-build cargo fmt --all --check
+orch-build cargo clippy --locked --workspace --all-targets -- -D warnings
+orch-build cargo test --locked --workspace
+scripts/web-test.sh        # WEB_TEST: PASS
+scripts/nix-check.sh       # NIX_CHECK: PASS  (builds both packages, evaluates the module)
+scripts/tunnel-check.sh    # TUNNEL_CHECK: PASS (tunnel module and wrapper, offline)
+```
+
+The final lines on this machine:
+
+```
+$ orch-build cargo build --locked --workspace
+    Finished `dev` profile [unoptimized] target(s) in 30.24s
+$ scripts/web-test.sh
+PASS test page-sync (web/test/sync.tear.ts) — 50/50 passed, 0 failed (600 steps)
+WEB_TEST: PASS
+$ scripts/nix-check.sh
+NIX_CHECK: PASS
+$ scripts/tunnel-check.sh
+TUNNEL_CHECK: PASS
+```
+
+`scripts/gate.sh` runs all of this plus the loopback end-to-end script and the browser run in one
+go — see [../README.md](../README.md) for the stage table. The web stage needs the network once
+(`bun install` of `@anomaly/tear`); everything else is offline.
+
+A flake only sees files git tracks, so commit before building the package: an untracked file is
+invisible to `nix build` and the resulting binary is quietly older than the tree.
+
+## 2. Add to the NixOS config
+
+**You run this.** Three edits in `~/eric-nixos`, then one rebuild. The repo is flake-parts plus
+`import-tree`: `flake.nix` declares the inputs, every `.nix` file under `modules/` is a flake-parts
+module, `modules/flake.nix` turns `config.configurations.nixos.<name>` into
+`flake.nixosConfigurations.<name>`, and `modules/hosts/amd/default.nix` is where the `amd` host
+configuration lives.
+
+1. `flake.nix`, after the `nix-index-database` input:
+
+   ```nix
+   inputs.dulynoted.url = "git+file:///home/eric/projects/dulynoted";
+   inputs.dulynoted.inputs.nixpkgs.follows = "nixpkgs";
+   ```
+
+   The repo has no remote, so `git+file://` is the whole story; `follows` keeps one nixpkgs.
+
+2. `modules/hosts/amd/default.nix` — give the file `inputs`, import the module and set the options.
+   The file currently starts with `{ config, ... }:` and its `imports` list holds one entry:
+
+   ```nix
+   { config, inputs, ... }:
+   {
+     configurations.nixos.amd =
+       { pkgs, ... }:
+       {
+         imports = [
+           config.flake.modules.nixos.workstation
+           inputs.dulynoted.nixosModules.default
+         ];
+
+         services.dulynoted = {
+           enable = true;
+           user = "eric";          # the login user: the service, the sync daemon, the
+           tunnel.enable = true;   # `dulynoted mcp` OpenCode starts and your shell share one uid
+         };
+       };
+   }
+   ```
+
+   Keep the rest of that attribute set (kernel, amdgpu, `system.stateVersion`) as it is.
+
+3. Rebuild from a shell in `~/eric-nixos`:
+
+   ```sh
+   nh os switch           # or: sudo nixos-rebuild switch --flake ~/eric-nixos#amd
+   ```
+
+   A rebuild restarts services and kills whatever runs inside them, so do not run it while agents
+   are working on this machine.
+
+The options you are most likely to touch (all in `nix/module.nix`):
+
+| option | default | what it does |
+| --- | --- | --- |
+| `services.dulynoted.user` | — (required) | the one uid that owns and opens the database |
+| `services.dulynoted.dataDir` | `/var/lib/dulynoted` | where `notes.db` and `sync.key` live; it must stay outside `/home` |
+| `services.dulynoted.node` | hostname | this machine's name inside the store, fixed when the database is created |
+| `services.dulynoted.bind` | `127.0.0.1:8788` | must be loopback; the assertion refuses anything else |
+| `services.dulynoted.proxyProtocol` | follows the tunnel | read a PROXY header; it and the tunnel's own setting must agree or every visitor connection breaks |
+| `services.dulynoted.tunnel.enable` | `false` | turns on `dulynoted-tunnel` with the same user, group and bind address |
+| `services.dulynoted.sync.*` | off | the replication daemon: `peers`, `bind`, `discovery`, `intervalSecs`, `openFirewall` |
+
+**How far this was verified.** `scripts/nix-check.sh` evaluates the module (both files, six
+variants including three that must fail their assertions) in minimal NixOS systems and builds both
+packages from the flake — `NIX_CHECK: PASS` above. The edits in `~/eric-nixos` were **not**
+evaluated: that repo belongs to the machine owner, and no agent may change or rebuild it.
+
+## 3. Check the service locally
+
+With the tunnel on, `dulynoted.service` starts with `--proxy-protocol`, so a connection that does
+not begin with a PROXY header is closed before HTTP:
+
+```sh
+curl --haproxy-protocol http://127.0.0.1:8788/healthz     # ok
+curl http://127.0.0.1:8788/healthz                        # no answer: curl exits 52
+```
+
+Both were run here against a `serve --proxy-protocol` on `127.0.0.1:8788`. Without
+`--proxy-protocol` (a local `serve`, or a tunnel configured with `proxyProtocol = null`) a plain
+`curl` answers:
+
+```sh
+curl -s http://127.0.0.1:8788/healthz
+# ok
+curl -i http://127.0.0.1:8788/healthz
+# HTTP/1.1 200 OK
+# content-type: text/plain; charset=utf-8
+# cache-control: no-cache
+# content-security-policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; …
+```
+
+**You run this** — after step 2, for the unit itself:
+
+```sh
+systemctl status dulynoted --no-pager
+journalctl -u dulynoted -n 50 --no-pager
+```
+
+The unit logs one line per request, `METHOD /path status device=<name|-> ip=<addr>`, and nothing
+else; query strings, bodies, cookies, pairing codes and note text never reach it.
+
+## 4. Create the tunnel
+
+**You run this**, once. The unit is already running (step 2) and has seeded a random 16-hex route
+name pointing at `127.0.0.1:8788`; the identity (token, key, certificate) does not exist yet, and
+only the relay can issue it.
+
+```sh
+dulynoted-tunnel setup
+```
+
+What happens, in order: the wrapper insists it is being run as the unit's user and that
+`dulynoted-tunnel.service` is active; it then sends `route add 127.0.0.1:8788 --proxy-protocol v2`
+for the profile, which creates the tunnel (`POST /api/tunnel`), submits a certificate signing
+request, prints `Waiting for certificate verification (this can take a few minutes)` with dots
+while the relay completes a DNS-01 ACME order, and finally prints the public URL as its **last
+line**:
+
+```
+Added route <route> → 127.0.0.1:8788
+https://<route>.<id>.opentunnel.xyz
+```
+
+The address is always `https://<route>.<id>.opentunnel.xyz`: the relay picks the 12-character
+`<id>` and the certificate covers exactly `<id>.opentunnel.xyz` and its wildcard, so **`<id>` is
+published in Certificate Transparency logs**; the 16-hex `<route>` never appears in a certificate
+and is the only unguessable part. Treat the full URL as private anyway — it is the address of the
+service, not a credential.
+
+Then confirm the bridge, not just the URL:
+
+```sh
+dulynoted-tunnel status        # Service: connected, 0 active connection(s) + one line per route
+dulynoted-tunnel url           # only the https://… line
+curl -s "$(dulynoted-tunnel url)/healthz"   # ok
+```
+
+If `setup` printed a URL but `status` says the service is not connected, read
+`/var/lib/dulynoted-tunnel/state/opentunnel/dulynoted/daemon.log`. Anything else is passed through
+to the client: `dulynoted-tunnel route list`, `dulynoted-tunnel route remove <name>`.
+
+## 5. Pair the phone
+
+**You run this.** The code is one-time and short-lived; the link carries it in the URL fragment,
+which the browser never sends to the server.
+
+```sh
+dulynoted pair phone --url "$(dulynoted-tunnel url)"
+```
+
+It prints `device phone`, `expires in 10 minutes`, `link https://<route>.<id>.opentunnel.xyz/#pair=<code>`,
+the QR code for that link in the terminal, and the code itself as `XXXXX-XXXXX`.
+
+1. Scan the QR code with the iPhone camera and open the link. The page posts the code once, the
+   service sets the credential cookie, the page strips the fragment from the address bar and says
+   it is paired, telling you to use Share → Add to Home Screen.
+2. **Then** tap Share → Add to Home Screen, and open the icon. The order matters: iOS copies
+   cookies into the installed web app at the moment `Add` is tapped, and nothing else — no
+   IndexedDB, no service worker, no local storage. Pair first, add second (iOS 17.2 and later).
+3. If the installed app says **Not paired**, the cookie copy did not happen (added before pairing,
+   added twice, or an iOS bug): make a second code and type it into the app's pair panel —
+   `dulynoted pair phone2 --url "$(dulynoted-tunnel url)"` — then type the code in lower case
+   without the dash. Each install is its own data store, so this is normal, not a failure.
+
+A laptop browser pairs exactly the same way: open the same link (or paste the code into the pair
+panel if you opened `/` first).
+
+```sh
+dulynoted device list              # NAME  created …  last seen …
+dulynoted device revoke phone      # forget one device and its credential
+```
+
+Lost or replaced phone: `dulynoted device revoke phone` and pair again. Revoking the last device
+does not lock you out of the machine — the CLI and `dulynoted mcp` do not use device credentials.
+
+## 6. Use it
+
+- **The page.** The list is the inbox, oldest first. Tap a note's text to edit it in place, **Done**
+  marks it handled (with an optional one-line outcome), **Delete** asks once, **All** shows handled
+  and unhandled together. With no network it keeps working: the note goes into the queue, the
+  status line says it is waiting, and it is sent when the connection comes back.
+- **The CLI** (with `--db` omitted it uses `$DULYNOTED_DB`, which the module sets to
+  `/var/lib/dulynoted/notes.db` for shells):
+
+  ```sh
+  dulynoted add "buy oat milk"                 # created n1a26bb58639-d904ea3c
+  dulynoted add                                # reads the text from stdin
+  dulynoted list                               # unhandled, oldest first, 20 at a time
+  dulynoted list --status handled --json
+  dulynoted show <id> --json
+  dulynoted edit <id> "new text"
+  dulynoted handle <id> --outcome "ordered on the way home"
+  dulynoted unhandle <id>
+  dulynoted delete <id>
+  dulynoted changes --after <store id>-<rev>   # what changed since a cursor
+  dulynoted stats                              # total / unhandled / handled / deleted / head rev / node / store
+  ```
+
+- **Where the data is.** `/var/lib/dulynoted/notes.db` plus SQLite's `-wal` and `-shm` while the
+  service runs. The tunnel's secrets are in `/var/lib/dulynoted-tunnel/`.
+
+- **Backup.** Never `cp` a live database: the file, its WAL and its SHM make one snapshot and a
+  copy of the first is not it. Use SQLite's own copy:
+
+  ```sh
+  nix shell nixpkgs#sqlite -c sqlite3 /var/lib/dulynoted/notes.db \
+      ".backup '/home/eric/notes-$(date +%F).db'"
+  # or, into a fresh file with no free pages:
+  nix shell nixpkgs#sqlite -c sqlite3 /var/lib/dulynoted/notes.db \
+      "VACUUM INTO '/home/eric/notes-$(date +%F).db'"
+  ```
+
+  Both were run here against a database with a WAL beside it, and the copy opens with the same
+  rows. A copy is a
+  snapshot to keep, not a replica: two copies that both keep taking writes diverge, and nothing
+  merges them later except the sync daemon between *running* databases.
+
+## 7. MCP for OpenCode
+
+**You run this.** OpenCode's config on this machine is generated by home-manager, so the server is
+registered in `~/eric-nixos/modules/home.nix`, not with `opencode mcp add`.
+
+The file builds `~/.config/opencode/opencode.json` by folding over a list that already contains
+`mcp.servers.browse` (and Crypt); add one more element to that list, next to `browse`:
+
+```nix
+{
+  mcp.servers.dulynoted = {
+    type = "local";
+    command = [
+      "/nix/store/<hash>-dulynoted-0.1.0/bin/dulynoted"   # this flake's package
+      "--db" "/var/lib/dulynoted/notes.db"                # explicit; see below
+      "mcp"
+      "--tools" "triage"                                  # read + mark handled; no add, edit or delete
+    ];
+    cwd = config.home.homeDirectory;
+    pool = true;
+  };
+}
+```
+
+The store path comes from `nix build .#dulynoted --print-out-paths` in this repo, or from
+`lib.getExe` on the flake's package output. `--tools triage` is the level an agent that only
+triages needs: `notes_list`, `notes_get`, `notes_changes`, `notes_stats`,
+`notes_mark_handled`, `notes_unhandle`. Use `--tools all` only if the agent should also be able to
+write and delete notes.
+
+The `--db` flag is passed explicitly on purpose: the module sets
+`environment.variables.DULYNOTED_DB`, which is a system-environment variable, and whether a
+`systemd --user` service started by home-manager inherits it was **not verified** here — the
+explicit flag cannot be wrong twice.
+
+Then rebuild and check:
+
+```sh
+nh os switch
+opencode mcp list          # expect a connected dulynoted entry
+```
+
+**Not done here:** nothing was registered, no rebuild was run, and no OpenCode client was connected
+to this server. That `opencode mcp list` shows it as connected is the expected end state, not an
+observed one. The wire, the tool list and the revision are covered by
+`apps/dulynoted/tests/mcp_*.rs`.
+
+## 8. Other machines (replication)
+
+**You run this** on `amd` to turn replication on, and on the other machine to join.
+
+On `amd`, in `~/eric-nixos/modules/hosts/amd/default.nix`:
+
+```nix
+services.dulynoted.sync = {
+  enable = true;
+  peers = [ "<the other machine's id>" ];   # id alone: found with mDNS on the LAN
+  openFirewall = true;                      # UDP 47810, plus 5353 for mDNS
+};
+```
+
+`dulynoted-sync id` prints a machine's endpoint id (and creates `sync.key` on first use); run it on
+both and put each id in the other's `peers`. A peer may also carry an address
+(`<id>@192.168.1.20:47810`), which is what `--discovery off` needs.
+
+```sh
+dulynoted-sync id                    # 64 hex characters, stable for this sync.key
+dulynoted-sync --version             # dulynoted-sync 0.1.0 rev=<build revision>
+dulynoted-sync run --db /var/lib/dulynoted/notes.db --node amd \
+    --peer <other id>@192.168.1.20:47810 --bind 0.0.0.0:47810 --discovery local
+dulynoted-sync once --db /var/lib/dulynoted/notes.db --peer <other id>@192.168.1.20:47810 \
+    --bind 127.0.0.1:47812 --discovery off
+```
+
+The same two commands, with loopback addresses and `--discovery off`, moved a note between two
+databases here (`peer=… pulled=1 pushed=1 cursor=1`); the unit's exact argv was not run against a
+second machine. Both `run` and `once` bind a socket of their own, so a `once` on the machine that
+already runs the unit needs a different port (47812 above) or it fails to bind.
+
+Firewall: **47810/udp in** on every machine that accepts, and **5353/udp in and out** for mDNS when
+`discovery = "local"`. No TCP port and no DNS: relays are disabled and nothing reaches a public
+service.
+
+A second Linux machine runs the same package: import `inputs.dulynoted.nixosModules.default`, set
+`services.dulynoted = { enable = true; user = "…"; sync = { enable = true; peers = [ "<amd's id>" ]; openFirewall = true; }; }`
+and rebuild. Its own service and tunnel options are independent of `amd`'s; a machine that only
+replicates can leave `tunnel.enable` off and run no HTTP service on the public internet, or run
+one on its own address.
+
+The MacBook: documented, **not verified**. There is no `launchd` unit and nothing was built for
+`aarch64-darwin`. From a shell, `dulynoted-sync run --db ~/Library/Application\ Support/dulynoted/notes.db --peer <amd's id> --bind 0.0.0.0:47810`
+needs the application firewall to allow incoming UDP for the binary (macOS asks on first run), and
+`mDNSResponder` already holds 5353 — the discovery crate shares it, which the crate is written for
+but which was never run on that machine.
+
+## 9. Updating
+
+```sh
+cd ~/projects/dulynoted && git commit  # the repo is local; the flake reads git+file://, so commit first
+cd ~/eric-nixos && nix flake update dulynoted && nh os switch
+```
+
+**You run this** — the rebuild restarts the units.
+
+A change to the **stored shape** (a column, a field, a meaning) is not something the code hides: per
+the project rule there is no version field and no conversion, so an old database is simply wrong.
+Stop the service, move the database aside and start again; every replica and the page's local state
+are recreated the same way.
+
+```sh
+sudo systemctl stop dulynoted dulynoted-sync dulynoted-tunnel
+sudo mv /var/lib/dulynoted/notes.db        /var/lib/dulynoted/notes.db.old
+sudo rm -f /var/lib/dulynoted/notes.db-wal /var/lib/dulynoted/notes.db-shm
+sudo systemctl start dulynoted dulynoted-tunnel
+# each other machine: move its database aside too, and re-pair the phones
+```
+
+Nothing reads `notes.db.old`; it is kept only until you are sure the new store is the one you want.
+A phone that still holds a cursor from the old store is handled: the sync response says
+`reset: true` and the page drops its cached notes.
+
+If only code changed, nothing on disk changes: pull, rebuild, done.
+
+## 10. Troubleshooting
+
+| symptom | check |
+| --- | --- |
+| `dulynoted-tunnel status` says not connected, or `setup` printed a URL but nothing answers | `systemctl status dulynoted-tunnel`, then `/var/lib/dulynoted-tunnel/state/opentunnel/dulynoted/daemon.log`; a URL printed before the bridge attached is normal for a few seconds |
+| `curl https://…/healthz` times out | is `dulynoted.service` up (`systemctl status dulynoted`)? is the route pointing at the address the service binds (`dulynoted-tunnel route list` vs `services.dulynoted.bind`)? |
+| every page load fails while `curl` on loopback works | the tunnel sends a PROXY header: `serve` must have `--proxy-protocol`, and `services.dulynoted.proxyProtocol` must match the tunnel's `proxyProtocol` (the module's assertion enforces it) |
+| the phone page says "Not paired" after installing | pair first, add to the home screen second; otherwise make a new code and type it into the app (step 5) |
+| `pair` answers 429, or the CLI prints a rate error | pairing is limited to 5 attempts a minute per visiting address and 20 a minute in total; wait for `Retry-After` |
+| the CLI prints `a device named … is already paired` | that name still has a device; use a new name or `dulynoted device revoke <name>` |
+| a device is missing from `device list` | it was revoked, or its code was never redeemed (a code that is only printed pairs nothing) |
+| `mcp` tools are missing in OpenCode | `--tools` level in the command; `opencode mcp list`; a tool above the level is not listed and answers `-32602` |
+| the sync daemon cannot find `amd` | both units running, `--peer` on both sides, UDP 47810 allowed in, 5353 allowed in and out for `--discovery local`; a peer with no address is skipped with one line under `--discovery off` |
+| a note is missing on another machine | it syncs within `--interval-secs` (60 s) of being written; `dulynoted changes` on both shows whether the row ever existed; a deleted note is a tombstone and is expected to be absent from `list` |
+| `dulynoted: …: the database belongs to node "amd", not "other"` | the file was created with a different `--node`; use the name the module uses (`services.dulynoted.node`, the hostname by default), or recreate the database |
