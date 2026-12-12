@@ -3,9 +3,9 @@
 
 mod common;
 
-use dulynoted_store::{Delete, MAX_ID, MAX_TEXT, Put, Store};
+use dulynoted_store::{Delete, Error, MAX_ID, MAX_TEXT, Put, Store};
 
-use common::EPOCH;
+use common::{EPOCH, remote_note};
 
 fn open() -> Store {
     Store::open_in_memory("amd").expect("open")
@@ -240,4 +240,44 @@ fn the_handled_register_survives_content_edits_and_deletion() {
     let (rows, _) = store.changes_since(0, 10).expect("changes");
     assert_eq!(rows[0].note.handled_outcome.as_deref(), Some("done"));
     assert_eq!(rows[0].note.handled, handled.handled);
+}
+
+#[test]
+fn the_row_cap_counts_tombstones_and_refuses_a_new_row() {
+    let mut store = open();
+    store.set_max_notes(3);
+    for id in ["n1", "n2", "n3"] {
+        assert_eq!(
+            store.put(id, "text", EPOCH, "cli", EPOCH).expect("put"),
+            Put::Created
+        );
+    }
+    // An edit reuses its row, so it still fits at the cap.
+    assert_eq!(
+        store
+            .put("n1", "changed", EPOCH, "cli", EPOCH + 1)
+            .expect("edit"),
+        Put::Edited
+    );
+    // A tombstone still counts: it is a row, and it is kept forever.
+    assert_eq!(
+        store.delete("n3", "cli", EPOCH + 2).expect("delete"),
+        Delete::Deleted
+    );
+    assert!(matches!(
+        store.put("n4", "text", EPOCH, "cli", EPOCH + 3),
+        Err(Error::Full)
+    ));
+    assert_eq!(store.stats().expect("stats").total, 2);
+
+    // A merge that would cross the cap is refused whole; one that fits is applied.
+    let row = remote_note("m1", "from a peer", "peer", "peer", EPOCH);
+    assert!(matches!(
+        store.merge(std::slice::from_ref(&row), EPOCH),
+        Err(Error::Full)
+    ));
+    assert!(store.get("m1").expect("get").is_none());
+    // An incoming update of a row that exists needs no new row.
+    let row = remote_note("n1", "newer", "peer", "peer", EPOCH + 10);
+    assert_eq!(store.merge(&[row], EPOCH + 10).expect("merge").updated, 1);
 }

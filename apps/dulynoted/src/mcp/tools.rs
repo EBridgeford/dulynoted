@@ -62,7 +62,7 @@ fn definition(name: &str) -> Option<Value> {
         "notes_list" => json!({
             "name": "notes_list",
             "title": "List notes",
-            "description": "The user's notes, oldest first when listing the unhandled inbox, so work happens in the order the notes arrived. status picks the inbox (unhandled, the default), the handled notes, or all live notes. Each note is a view whose text is cut to its first 4000 characters with truncated: true when it was longer; read the whole note with notes_get. count says how many are returned and unhandledTotal how many notes are still unhandled.",
+            "description": "The user's notes, oldest first when listing the unhandled inbox, so work happens in the order the notes arrived. status picks the inbox (unhandled, the default), the handled notes, or all live notes. Each note is a view whose text is cut to its first 4000 characters with truncated: true when it was longer; read the whole note with notes_get. local is true when this machine made the note's last write and false when it arrived by replication. count says how many are returned and unhandledTotal how many notes are still unhandled.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -87,7 +87,7 @@ fn definition(name: &str) -> Option<Value> {
         "notes_get" => json!({
             "name": "notes_get",
             "title": "Get note",
-            "description": "One note in full by id, its text uncut, with createdAt, createdMs, editedAt, editedMs, origin, handled and, when handled, handledAt and handledOutcome. Use it before doing the work a note asks for. An id no live note has, including a deleted one, is refused with \"No such note.\"",
+            "description": "One note in full by id, its text uncut, with createdAt, createdMs, editedAt, editedMs, origin, local, handled and, when handled, handledAt and handledOutcome. local is true when this machine made the last write and false when the note arrived by replication. Use it before doing the work a note asks for. An id no live note has, including a deleted one, is refused with \"No such note.\"",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -104,7 +104,7 @@ fn definition(name: &str) -> Option<Value> {
         "notes_changes" => json!({
             "name": "notes_changes",
             "title": "Changes since a cursor",
-            "description": "What changed in this database after a cursor, oldest change first. Pass the cursor a previous call returned as after; without after it starts at the beginning. Each change is the note's CURRENT state, so a note changed twice appears once, with deleted and rev added; a deleted note has deleted true and empty text. cursor is the position to pass back and more says whether further changes are already waiting. The server keeps no per-client state, so the cursor is the whole state. A cursor from another database, or one ahead of this one, is refused: read the notes again with notes_list and call this without after.",
+            "description": "What changed in this database after a cursor, oldest change first. Pass the cursor a previous call returned as after; without after it starts at the beginning. Each change is the note's CURRENT state, so a note changed twice appears once, with deleted and rev added; a deleted note has deleted true and empty text. Each text is cut to its first 4000 characters with truncated: true when it was longer, like notes_list; read one in full with notes_get. cursor is the position to pass back and more says whether further changes are already waiting. The server keeps no per-client state, so the cursor is the whole state. A cursor from another database, or one ahead of this one, is refused: read the notes again with notes_list and call this without after.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -272,7 +272,11 @@ fn notes_list(
     finished(backend.with_store(&mut |store| {
         let notes = store.list(status, limit).map_err(failed)?;
         let unhandled_total = store.stats().map_err(failed)?.unhandled;
-        let views: Vec<Value> = notes.iter().map(|note| note_view(note, true)).collect();
+        let node = store.node();
+        let views: Vec<Value> = notes
+            .iter()
+            .map(|note| note_view(note, true, node))
+            .collect();
         Ok(json!({
             "notes": views,
             "count": views.len(),
@@ -286,7 +290,7 @@ fn notes_get(arguments: &Map<String, Value>, backend: &mut dyn Backend) -> Resul
     let id = note_id(arguments, "id")?;
     finished(
         backend.with_store(&mut |store| match store.get(&id).map_err(failed)? {
-            Some(note) => Ok(note_view(&note, false)),
+            Some(note) => Ok(note_view(&note, false, store.node())),
             None => Err(NO_SUCH_NOTE.to_owned()),
         }),
     )
@@ -313,7 +317,8 @@ fn notes_changes(
         let more = rows.len() > limit;
         rows.truncate(limit);
         let cursor = rows.last().map_or(from, |row| row.rev);
-        let changes: Vec<Value> = rows.iter().map(change_view).collect();
+        let node = store.node();
+        let changes: Vec<Value> = rows.iter().map(|row| change_view(row, node)).collect();
         Ok(json!({
             "changes": changes,
             "cursor": cursor_format(&stats.store_id, cursor),
@@ -462,8 +467,9 @@ fn put_name(put: Put) -> &'static str {
 }
 
 /// One note as the tools expose it. `truncate` shortens the text for lists; every other
-/// tool returns it whole.
-fn note_view(note: &Note, truncate: bool) -> Value {
+/// tool returns it whole. `local` is the one provenance bit a peer cannot forge: the store
+/// stamps every write made through this machine with its own node.
+fn note_view(note: &Note, truncate: bool, node: &str) -> Value {
     let mut view = Map::new();
     view.insert("id".to_owned(), json!(note.id));
     view.insert("createdAt".to_owned(), json!(iso8601(note.created_ms)));
@@ -471,6 +477,7 @@ fn note_view(note: &Note, truncate: bool) -> Value {
     view.insert("editedAt".to_owned(), json!(iso8601(note.edited_ms)));
     view.insert("editedMs".to_owned(), json!(note.edited_ms));
     view.insert("origin".to_owned(), json!(note.origin));
+    view.insert("local".to_owned(), json!(note.edit.node == node));
     view.insert("handled".to_owned(), json!(note.handled_ms.is_some()));
     if let Some(handled_ms) = note.handled_ms {
         view.insert("handledAt".to_owned(), json!(iso8601(handled_ms)));
@@ -490,9 +497,10 @@ fn note_view(note: &Note, truncate: bool) -> Value {
     Value::Object(view)
 }
 
-/// One change of `notes_changes`: the note's current state plus `deleted` and `rev`.
-fn change_view(change: &Changed) -> Value {
-    let mut view = match note_view(&change.note, false) {
+/// One change of `notes_changes`: the note's current state plus `deleted` and `rev`. The
+/// text is cut like `notes_list`, so one change page cannot carry 200 whole transcripts.
+fn change_view(change: &Changed, node: &str) -> Value {
+    let mut view = match note_view(&change.note, true, node) {
         Value::Object(view) => view,
         other => return other,
     };

@@ -60,6 +60,13 @@ impl Store {
                     .to_owned(),
             ));
         }
+        // "cli" and "mcp" are the origins this machine writes as; a paired device using one
+        // would make its notes indistinguishable from a local write.
+        if matches!(device, "cli" | "mcp") {
+            return Err(Error::Invalid(format!(
+                "{device:?} is reserved: it marks notes written on this machine"
+            )));
+        }
         let tx = begin(self)?;
         tx.execute("DELETE FROM pairings WHERE expires_ms <= ?1", [now_ms])?;
         let paired: bool = tx.query_row(

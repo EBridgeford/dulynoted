@@ -9,7 +9,7 @@
 use rusqlite::OptionalExtension;
 
 use crate::schema::{
-    NOTE_COLUMNS, begin, meta_i64, next_rev, read_note, read_row, tick, write_note,
+    NOTE_COLUMNS, begin, meta_i64, next_rev, note_rows, read_note, read_row, tick, write_note,
 };
 use crate::{
     Delete, Error, MAX_OUTCOME, MAX_TEXT, Note, Put, SetHandled, Stats, Status, Store, valid_id,
@@ -17,6 +17,11 @@ use crate::{
 };
 
 const ID_RULE: &str = "a note id must be 1 to 128 characters of letters, digits, '.', '_' or '-'";
+
+/// How far a peer's stamp may run ahead of this machine's clock. A replica can be offline
+/// for months (old stamps are fine), but a stamp far in the future is a broken or hostile
+/// clock: absorbing it would pin this store's clock and reorder every later local edit.
+const MAX_CLOCK_AHEAD_MS: i64 = 86_400_000;
 
 fn check_id(id: &str) -> Result<(), Error> {
     if valid_id(id) {
@@ -52,11 +57,12 @@ fn check_text(text: &str) -> Result<(), Error> {
 
 /// Every check a row arriving from a peer must pass before it may be written. Merge
 /// validates the whole batch first, so a bad page is all-or-nothing.
-pub(crate) fn validate_note(note: &Note) -> Result<(), Error> {
+pub(crate) fn validate_note(note: &Note, now_ms: i64) -> Result<(), Error> {
     check_id(&note.id)?;
     check_name("origin", &note.origin)?;
     check_name("node", &note.edit.node)?;
     check_name("node", &note.handled.node)?;
+    check_times(note, now_ms)?;
     if note.deleted {
         if !note.text.is_empty() {
             return Err(Error::Invalid(
@@ -74,6 +80,29 @@ pub(crate) fn validate_note(note: &Note) -> Result<(), Error> {
         return Err(Error::Invalid(format!(
             "a handled outcome must be at most {MAX_OUTCOME} bytes"
         )));
+    }
+    Ok(())
+}
+
+/// The time fields a remote row carries must sit in a believable window: no stamp more than
+/// a day past `now_ms`, and no created/edited/handled wall before the epoch. Stamps
+/// themselves have no lower bound, because a replica may have been offline for months.
+fn check_times(note: &Note, now_ms: i64) -> Result<(), Error> {
+    let horizon = now_ms.saturating_add(MAX_CLOCK_AHEAD_MS);
+    if note.edit.wall_millis > horizon
+        || note.handled.wall_millis > horizon
+        || note.created_ms > horizon
+        || note.edited_ms > horizon
+        || note.handled_ms.is_some_and(|ms| ms > horizon)
+    {
+        return Err(Error::Invalid(
+            "a peer's timestamp is more than a day after this machine's clock".to_owned(),
+        ));
+    }
+    if note.created_ms < 0 || note.edited_ms < 0 || note.handled_ms.is_some_and(|ms| ms < 0) {
+        return Err(Error::Invalid(
+            "a peer's timestamp is before the epoch".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -140,6 +169,7 @@ impl Store {
         check_text(text)?;
         check_name("origin", origin)?;
         let node = self.node.clone();
+        let max_notes = self.max_notes;
         let tx = begin(self)?;
         match read_row(&tx, id)? {
             Some(current) => {
@@ -166,6 +196,10 @@ impl Store {
                 Ok(Put::Edited)
             }
             None => {
+                // Only a new row can cross the cap: an edit reuses its row.
+                if note_rows(&tx)? >= max_notes {
+                    return Err(Error::Full);
+                }
                 let edit = tick(&tx, &node, now_ms)?;
                 let rev = next_rev(&tx)?;
                 let note = Note {

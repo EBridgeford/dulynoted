@@ -37,9 +37,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::protocol::{self, Done, Hello, Message, Page};
 
-/// Rows per page. 200 keeps a page around 10-100 KiB of JSON, well under the 4 MiB frame
-/// cap, and a 5k-note first sync at 25 round trips.
-pub const PAGE: usize = 200;
+pub use crate::protocol::PAGE;
 
 /// What one half of a session did, for the log line and for the tests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

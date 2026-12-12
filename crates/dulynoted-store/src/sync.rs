@@ -9,7 +9,8 @@ use rusqlite::{OptionalExtension, params};
 use crate::hlc::Hlc;
 use crate::notes::{merge_notes, validate_note};
 use crate::schema::{
-    NOTE_COLUMNS, begin, next_rev, read_clock, read_note, read_row, write_clock, write_note,
+    NOTE_COLUMNS, begin, next_rev, note_rows, read_clock, read_note, read_row, write_clock,
+    write_note,
 };
 use crate::{Changed, Error, MergeStats, Note, Store};
 
@@ -47,19 +48,26 @@ impl Store {
     /// write made after this merge orders after everything seen so far.
     pub fn merge(&mut self, rows: &[Note], now_ms: i64) -> Result<MergeStats, Error> {
         for row in rows {
-            validate_note(row)?;
+            validate_note(row, now_ms)?;
         }
         let mut stats = MergeStats::default();
         if rows.is_empty() {
             return Ok(stats);
         }
+        let max_notes = self.max_notes;
         let tx = begin(self)?;
+        // The cap counts tombstones too, so a peer cannot bury the store in deleted rows.
+        let mut rows_held = note_rows(&tx)?;
         let mut clock = read_clock(&tx)?;
         for row in rows {
             clock = Hlc::receive(&clock, &row.edit, now_ms);
             clock = Hlc::receive(&clock, &row.handled, now_ms);
             match read_row(&tx, &row.id)? {
                 None => {
+                    if rows_held >= max_notes {
+                        return Err(Error::Full);
+                    }
+                    rows_held += 1;
                     let rev = next_rev(&tx)?;
                     write_note(&tx, row, rev)?;
                     stats.inserted += 1;

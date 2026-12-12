@@ -37,36 +37,41 @@ impl Hlc {
         }
     }
 
-    /// Stamp for a received remote event: strictly greater than both inputs.
+    /// Stamp for a received remote event: never smaller than either input.
     pub fn receive(local: &Hlc, remote: &Hlc, now_millis: i64) -> Hlc {
         let wall = local.wall_millis.max(remote.wall_millis).max(now_millis);
-        if wall == local.wall_millis && wall == remote.wall_millis {
-            return bump(&Hlc::new(
+        let next = if wall == local.wall_millis && wall == remote.wall_millis {
+            bump(&Hlc::new(
                 wall,
                 local.counter.max(remote.counter),
                 local.node.clone(),
-            ));
+            ))
+        } else if wall == local.wall_millis {
+            bump(&Hlc::new(wall, local.counter, local.node.clone()))
+        } else if wall == remote.wall_millis {
+            bump(&Hlc::new(wall, remote.counter, local.node.clone()))
+        } else {
+            // now_millis is the highest: a fresh wall reading needs no carry.
+            Hlc::new(wall, 0, local.node.clone())
+        };
+        // Only a clock already at (i64::MAX, u32::MAX) cannot advance. Then it keeps the
+        // greatest stamp it has seen instead of wrapping to a smaller one.
+        if next > *local && next > *remote {
+            next
+        } else {
+            local.max(remote).clone()
         }
-        if wall == local.wall_millis {
-            return bump(&Hlc::new(wall, local.counter, local.node.clone()));
-        }
-        if wall == remote.wall_millis {
-            return bump(&Hlc::new(wall, remote.counter, local.node.clone()));
-        }
-        // now_millis is the highest: a fresh wall reading needs no carry.
-        Hlc::new(wall, 0, local.node.clone())
     }
 }
 
-/// counter + 1, carrying into the wall at saturation (2^32 events per ms).
+/// counter + 1, carrying into the wall at saturation (2^32 events per ms). A clock already at
+/// the top of both cannot advance, so it stays put rather than wrapping.
 fn bump(stamp: &Hlc) -> Hlc {
     if stamp.counter == u32::MAX {
-        let wall = if stamp.wall_millis == i64::MAX {
-            i64::MAX
-        } else {
-            stamp.wall_millis + 1
-        };
-        Hlc::new(wall, 0, stamp.node.clone())
+        if stamp.wall_millis == i64::MAX {
+            return stamp.clone();
+        }
+        Hlc::new(stamp.wall_millis + 1, 0, stamp.node.clone())
     } else {
         Hlc::new(stamp.wall_millis, stamp.counter + 1, stamp.node.clone())
     }

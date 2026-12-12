@@ -192,3 +192,41 @@ async fn mdns_finds_a_peer_from_its_id_alone() {
     endpoint_a.close().await;
     endpoint_b.close().await;
 }
+
+/// The key is the machine's identity: a directory this call did not create is left as it
+/// was, and a key copied in with a loose mode is tightened before it is used.
+#[test]
+fn the_key_directory_is_left_alone_and_an_existing_key_is_tightened() {
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    let scratch = Scratch::new("key-modes");
+    let shared = scratch.path.join("shared");
+    std::fs::create_dir_all(&shared).expect("shared dir");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let key = shared.join("sync.key");
+
+    let first = node::load_or_create_key(&key).expect("create");
+    assert_eq!(
+        mode(&shared),
+        0o755,
+        "an existing directory is not chmodded"
+    );
+    assert_eq!(mode(&key), 0o600, "a new key is private");
+
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let again = node::load_or_create_key(&key).expect("load");
+    assert_eq!(again.public(), first.public());
+    assert_eq!(mode(&key), 0o600, "an existing key is tightened");
+
+    // A directory this call creates is its own, and private.
+    let fresh = scratch.path.join("fresh");
+    let created = node::load_or_create_key(&fresh.join("sync.key")).expect("create");
+    assert_eq!(mode(&fresh), 0o700);
+    assert_eq!(created.public().to_string().len(), 64);
+}

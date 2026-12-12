@@ -1,6 +1,6 @@
 //! The frame layer on its own: round trip, the documented JSON shape, the 4 MiB cap,
 //! `deny_unknown_fields` and the absent version field.
-use dulynoted_sync::protocol::{self, Done, Hello, MAX_FRAME, Message, Page};
+use dulynoted_sync::protocol::{self, Done, Hello, MAX_FRAME, Message, PAGE, Page};
 use tokio::io::AsyncWriteExt;
 
 use crate::support::note;
@@ -115,4 +115,35 @@ async fn an_unknown_key_is_rejected() {
         protocol::read_message(&mut right).await,
         Err(protocol::Error::Invalid(_))
     ));
+}
+
+/// The contract gives a page 200 rows and the reader enforces it: one frame must not hand
+/// thousands of rows to a single merge.
+#[tokio::test]
+async fn a_page_larger_than_two_hundred_rows_is_a_protocol_error() {
+    let rows: Vec<_> = (0..PAGE)
+        .map(|index| note(&format!("n{index}"), "text"))
+        .collect();
+    let payload = serde_json::to_vec(&Message::Page(Page {
+        rows,
+        cursor: PAGE as i64,
+    }))
+    .expect("json");
+    let (mut left, mut right) = tokio::io::duplex(1 << 20);
+    write_raw(&mut left, &payload).await;
+    match protocol::read_message(&mut right).await {
+        Ok(Message::Page(page)) => assert_eq!(page.rows.len(), PAGE),
+        other => panic!("a full page must be accepted, got {other:?}"),
+    }
+
+    let rows: Vec<_> = (0..=PAGE)
+        .map(|index| note(&format!("n{index}"), "text"))
+        .collect();
+    let payload = serde_json::to_vec(&Message::Page(Page { rows, cursor: 1 })).expect("json");
+    let (mut left, mut right) = tokio::io::duplex(1 << 20);
+    write_raw(&mut left, &payload).await;
+    match protocol::read_message(&mut right).await {
+        Err(protocol::Error::Invalid(what)) => assert!(what.contains("200"), "{what}"),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
 }

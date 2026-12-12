@@ -3,7 +3,7 @@
 
 mod common;
 
-use dulynoted_store::{Hlc, MAX_OUTCOME, MAX_TEXT, MergeStats, Store, merge_notes};
+use dulynoted_store::{Error, Hlc, MAX_OUTCOME, MAX_TEXT, MergeStats, Note, Store, merge_notes};
 
 use common::{EPOCH, all_notes, remote_note};
 
@@ -311,4 +311,87 @@ fn a_remote_tombstone_replaces_live_text_when_its_stamp_is_greater() {
         }
     );
     assert!(store.get("n1").expect("get").is_none());
+}
+const DAY: i64 = 86_400_000;
+
+/// A peer stamp a day ahead is tolerated; anything past that rejects the whole page and is
+/// never absorbed by the clock.
+#[test]
+fn a_row_stamped_far_in_the_future_is_refused_and_changes_nothing() {
+    let mut store = store();
+    store.put("n1", "mine", EPOCH, "cli", EPOCH).expect("put");
+    let before = store.get("n1").expect("get").expect("note");
+    let head = store.head_rev().expect("rev");
+    let horizon = EPOCH + DAY;
+
+    let mut poisoned: Vec<Note> = Vec::new();
+    let mut row = remote_note("n1", "attacker", "peer", "peer", EPOCH + 1_000);
+    row.edit = Hlc::new(horizon + 1, 0, "peer");
+    poisoned.push(row);
+    let mut row = remote_note("n1", "attacker", "peer", "peer", EPOCH + 1_000);
+    row.handled = Hlc::new(horizon + 1, 0, "peer");
+    poisoned.push(row);
+    let mut row = remote_note("n1", "attacker", "peer", "peer", EPOCH + 1_000);
+    row.created_ms = horizon + 1;
+    poisoned.push(row);
+    let mut row = remote_note("n1", "attacker", "peer", "peer", EPOCH + 1_000);
+    row.edited_ms = horizon + 1;
+    poisoned.push(row);
+    let mut row = remote_note("n1", "attacker", "peer", "peer", EPOCH + 1_000);
+    row.handled_ms = Some(horizon + 1);
+    row.handled_outcome = Some("done".to_owned());
+    poisoned.push(row);
+    let mut row = remote_note("n1", "attacker", "peer", "peer", EPOCH + 1_000);
+    row.created_ms = -1;
+    poisoned.push(row);
+    let mut row = remote_note("n1", "attacker", "peer", "peer", EPOCH + 1_000);
+    row.edited_ms = -1;
+    poisoned.push(row);
+    let mut row = remote_note("n1", "attacker", "peer", "peer", EPOCH + 1_000);
+    row.handled_ms = Some(-1);
+    poisoned.push(row);
+
+    for row in poisoned {
+        assert!(
+            matches!(
+                store.merge(std::slice::from_ref(&row), EPOCH),
+                Err(Error::Invalid(_))
+            ),
+            "{row:?}"
+        );
+        assert_eq!(
+            store.get("n1").expect("get"),
+            Some(before.clone()),
+            "{row:?} changed the note"
+        );
+        assert_eq!(store.head_rev().expect("rev"), head, "{row:?} took a rev");
+    }
+
+    // The clock absorbed none of it: a local write still stamps at the injected now.
+    store
+        .put("n2", "after", EPOCH, "cli", EPOCH + 7)
+        .expect("put");
+    let note = store.get("n2").expect("get").expect("note");
+    assert_eq!(note.edit.wall_millis, EPOCH + 7, "{note:?}");
+}
+
+#[test]
+fn a_row_exactly_at_the_future_horizon_is_accepted() {
+    let mut store = store();
+    let row = remote_note("n1", "ahead", "peer", "peer", EPOCH + DAY);
+    assert_eq!(store.merge(&[row], EPOCH).expect("merge").inserted, 1);
+}
+
+#[test]
+fn a_month_old_row_is_accepted() {
+    let mut store = store();
+    let month = EPOCH - 30 * DAY;
+    let mut row = remote_note("n1", "old news", "peer", "peer", month);
+    row.created_ms = month;
+    row.edited_ms = month;
+    assert_eq!(store.merge(&[row], EPOCH).expect("merge").inserted, 1);
+    assert_eq!(
+        store.get("n1").expect("get").expect("note").text,
+        "old news"
+    );
 }

@@ -36,6 +36,10 @@ pub const MAX_TEXT: usize = 65_536;
 pub const MAX_ID: usize = 128;
 pub const MAX_OUTCOME: usize = 2_000;
 
+/// The most note rows one store holds, tombstones included. Past it a new note is refused
+/// with [`Error::Full`], so one stolen credential (or one peer) cannot fill the disk.
+pub const MAX_NOTES: usize = 50_000;
+
 /// Maximum length of a device, node or origin name.
 const MAX_NAME: usize = 64;
 
@@ -153,4 +157,8 @@ pub enum Error {
     Invalid(String),
     #[error("the database belongs to node {stored:?}, not {given:?}")]
     NodeMismatch { stored: String, given: String },
+    #[error("the database file does not exist (nothing was created)")]
+    Missing(std::path::PathBuf),
+    #[error("the store is full: it already holds {} note rows", MAX_NOTES)]
+    Full,
 }

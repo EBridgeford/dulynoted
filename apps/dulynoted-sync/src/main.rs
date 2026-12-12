@@ -149,6 +149,9 @@ async fn once(config: &Config) -> Result<i32, String> {
                 peer.short(),
                 config.discovery
             );
+            // A skip is a failure here: a script running `once` as "sync now" must not read
+            // "up to date" from a round that never reached the peer.
+            failed += 1;
             continue;
         }
         match sync_round(&endpoint, &store, peer, config.discovery).await {

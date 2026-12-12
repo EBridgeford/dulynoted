@@ -175,3 +175,63 @@ fn two_stores_on_one_file_see_each_others_writes() {
     assert_eq!(b.stats().expect("stats").total, 42);
     assert_eq!(a.head_rev().expect("rev"), b.head_rev().expect("rev"));
 }
+
+#[test]
+fn open_existing_refuses_a_missing_file_and_creates_nothing() {
+    let scratch = Scratch::new("existing");
+    let db = scratch.db();
+    match Store::open_existing(&db, Some("amd")) {
+        Err(Error::Missing(path)) => assert_eq!(path, db),
+        Err(other) => panic!("expected Error::Missing, got {other}"),
+        Ok(_) => panic!("expected Error::Missing, got a store"),
+    }
+    assert!(!db.exists(), "open_existing created {}", db.display());
+    assert!(
+        !db.parent().expect("parent").exists(),
+        "open_existing created the directory"
+    );
+
+    // Once the file exists it opens like any other, under the node it remembers.
+    {
+        let store = Store::open(&db, Some("amd")).expect("open");
+        assert_eq!(store.node(), "amd");
+    }
+    let store = Store::open_existing(&db, None).expect("open existing");
+    assert_eq!(store.node(), "amd");
+}
+
+#[test]
+fn racing_first_opens_agree_on_one_store_id_and_node() {
+    let scratch = Scratch::new("race");
+    for round in 0..30 {
+        let path = scratch.path.join(format!("round-{round}.db"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut workers = Vec::new();
+        for index in 0..8 {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            workers.push(std::thread::spawn(move || {
+                // Eight names on a fresh file: exactly one creates it, the rest disagree.
+                barrier.wait();
+                Store::open(&path, Some(&format!("node{index}")))
+                    .map(|store| (store.node().to_owned(), store.store_id().to_owned()))
+            }));
+        }
+        let mut opened: Vec<(String, String)> = Vec::new();
+        let mut mismatched = 0;
+        for worker in workers {
+            match worker.join().expect("the opener thread") {
+                Ok(store) => opened.push(store),
+                Err(Error::NodeMismatch { .. }) => mismatched += 1,
+                Err(other) => panic!("round {round}: unexpected {other}"),
+            }
+        }
+        assert_eq!(opened.len(), 1, "round {round}: {opened:?}");
+        assert_eq!(mismatched, 7, "round {round}");
+        let store = Store::open_existing(&path, None).expect("reopen");
+        assert_eq!(
+            (store.node(), store.store_id()),
+            (opened[0].0.as_str(), opened[0].1.as_str())
+        );
+    }
+}

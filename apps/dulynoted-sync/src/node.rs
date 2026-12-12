@@ -74,9 +74,15 @@ pub fn load_or_create_key(path: &Path) -> Result<SecretKey, String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
+        // Only a directory this call creates is made private: chmodding a directory the
+        // person already chose (a shared state directory, or /tmp for a one-off --db) would
+        // change something this process does not own.
+        let created = !parent.exists();
         fs::create_dir_all(parent)
             .map_err(|error| format!("create {}: {error}", parent.display()))?;
-        restrict_dir(parent)?;
+        if created {
+            restrict_dir(parent)?;
+        }
     }
     match fs::read(path) {
         Ok(bytes) => key_from_bytes(path, &bytes),
@@ -86,6 +92,9 @@ pub fn load_or_create_key(path: &Path) -> Result<SecretKey, String> {
 }
 
 fn key_from_bytes(path: &Path, bytes: &[u8]) -> Result<SecretKey, String> {
+    // The key is this machine's identity; a file copied in with a looser mode is tightened
+    // before it is used.
+    tighten(path)?;
     let array: [u8; 32] = bytes.try_into().map_err(|_| {
         format!(
             "{}: expected 32 key bytes, found {}",
@@ -132,6 +141,19 @@ fn restrict_dir(path: &Path) -> Result<(), String> {
 
 #[cfg(not(unix))]
 fn restrict_dir(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Make an existing key file private, whatever mode it arrived with.
+#[cfg(unix)]
+fn tighten(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|error| format!("chmod {}: {error}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn tighten(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 

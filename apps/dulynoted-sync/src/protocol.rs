@@ -17,6 +17,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Largest frame this side will read or write, in bytes of JSON payload.
 pub const MAX_FRAME: usize = 4 << 20;
 
+/// Rows per page. 200 keeps a page around 10-100 KiB of JSON, well under the frame cap, and
+/// a 5k-note first sync at 25 round trips. The receiver refuses a page with more: one frame
+/// could otherwise hand thousands of rows to a single merge.
+pub const PAGE: usize = 200;
+
 /// Dialer -> acceptor: who I am and how much of your history I have already read.
 ///
 /// `node` is the store's node name, carried for logs only: the peer's identity is its
@@ -144,10 +149,12 @@ where
     let mut payload = vec![0u8; length];
     reader.read_exact(&mut payload).await?;
     let message: Message = serde_json::from_slice(&payload)?;
-    if let Message::Done(done) = &message
-        && !done.done
-    {
-        return Err(Error::Invalid("done is false"));
+    match &message {
+        Message::Done(done) if !done.done => return Err(Error::Invalid("done is false")),
+        Message::Page(page) if page.rows.len() > PAGE => {
+            return Err(Error::Invalid("a page carries more than 200 rows"));
+        }
+        _ => {}
     }
     Ok(message)
 }

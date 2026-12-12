@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use dulynoted_store::{Changed, Delete, Note, Put, SetHandled, Status};
 
-use super::{emit, emit_json, fail, open};
+use super::{emit, emit_json, fail, open, open_existing};
 use crate::{cursor_format, cursor_parse, iso8601, new_note_id, now_ms};
 
 /// Who a write from this command line is attributed to.
@@ -18,7 +18,7 @@ pub(crate) fn list(
     limit: usize,
     json: bool,
 ) -> ExitCode {
-    let store = match open(db, node) {
+    let store = match open_existing(db, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -33,7 +33,7 @@ pub(crate) fn list(
 }
 
 pub(crate) fn show(db: &Path, node: Option<&str>, id: &str, json: bool) -> ExitCode {
-    let store = match open(db, node) {
+    let store = match open_existing(db, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -73,7 +73,7 @@ pub(crate) fn edit(db: &Path, node: Option<&str>, id: &str, words: &[String]) ->
         Ok(text) => text,
         Err(message) => return fail(&message),
     };
-    let mut store = match open(db, node) {
+    let mut store = match open_existing(db, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -92,7 +92,7 @@ fn report(outcome: Result<Put, dulynoted_store::Error>, id: &str) -> ExitCode {
 }
 
 pub(crate) fn delete(db: &Path, node: Option<&str>, id: &str) -> ExitCode {
-    let mut store = match open(db, node) {
+    let mut store = match open_existing(db, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -105,7 +105,7 @@ pub(crate) fn delete(db: &Path, node: Option<&str>, id: &str) -> ExitCode {
 }
 
 pub(crate) fn handle(db: &Path, node: Option<&str>, id: &str, outcome: Option<&str>) -> ExitCode {
-    let mut store = match open(db, node) {
+    let mut store = match open_existing(db, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -120,7 +120,7 @@ pub(crate) fn handle(db: &Path, node: Option<&str>, id: &str, outcome: Option<&s
 }
 
 pub(crate) fn unhandle(db: &Path, node: Option<&str>, id: &str) -> ExitCode {
-    let mut store = match open(db, node) {
+    let mut store = match open_existing(db, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -139,7 +139,7 @@ pub(crate) fn changes(
     limit: usize,
     json: bool,
 ) -> ExitCode {
-    let store = match open(db, node) {
+    let store = match open_existing(db, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -181,7 +181,7 @@ pub(crate) fn changes(
 }
 
 pub(crate) fn stats(db: &Path, node: Option<&str>, json: bool) -> ExitCode {
-    let store = match open(db, node) {
+    let store = match open_existing(db, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };

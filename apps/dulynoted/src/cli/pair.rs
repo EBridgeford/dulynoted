@@ -53,6 +53,13 @@ pub(crate) fn command(args: &[String]) -> Result<Command, String> {
                         "a device name must be 1 to 64 characters of letters, digits, '.', '_' or '-', not {other:?}"
                     ));
                 }
+                // "cli" and "mcp" are the origins local writes carry; a device using one
+                // would make its notes indistinguishable from this machine's own.
+                if matches!(other, "cli" | "mcp") {
+                    return Err(format!(
+                        "a device cannot be named {other:?}: that name marks notes written on this machine"
+                    ));
+                }
                 name = Some(other.to_owned());
                 rest = tail;
             }
@@ -126,7 +133,7 @@ pub(crate) fn run(
     let code = match store.pairing_create(name, ttl_minutes * 60_000, now_ms()) {
         Ok(code) => code,
         // A name that is already paired is the only check the store can still fail here: the
-        // CLI checked the name's shape before opening the database.
+        // CLI checked the name's shape and the reserved names before opening the database.
         Err(StoreError::Invalid(message)) => {
             return fail(&format!(
                 "{message}; revoke it first with: dulynoted device revoke {name}"

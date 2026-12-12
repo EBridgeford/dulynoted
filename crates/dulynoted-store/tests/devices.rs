@@ -318,3 +318,17 @@ fn codes_and_credentials_are_never_stored_in_clear() {
         "the sha256 hex of the credential should be stored"
     );
 }
+
+#[test]
+fn pairing_refuses_the_names_this_machine_writes_as() {
+    let mut store = store();
+    for name in ["cli", "mcp"] {
+        let error = store
+            .pairing_create(name, 600_000, EPOCH)
+            .expect_err("a reserved name");
+        assert!(error.to_string().contains("reserved"), "{error}");
+    }
+    assert!(store.device_list().expect("list").is_empty());
+    // The rule is exact: only those two names are taken.
+    assert!(store.pairing_create("cli2", 600_000, EPOCH).is_ok());
+}

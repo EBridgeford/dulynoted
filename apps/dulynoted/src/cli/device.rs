@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use dulynoted_store::Device;
 
-use super::{Command, checked_name, emit, emit_json, fail, json_flag, open};
+use super::{Command, checked_name, emit, emit_json, fail, json_flag, open_existing};
 use crate::iso8601;
 
 pub(crate) fn command(args: &[String]) -> Result<Command, String> {
@@ -29,7 +29,7 @@ pub(crate) fn command(args: &[String]) -> Result<Command, String> {
 }
 
 pub(crate) fn list(db: &Path, node: Option<&str>, json: bool) -> ExitCode {
-    let store = match open(db, node) {
+    let store = match open_existing(db, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -65,7 +65,7 @@ fn device_json(device: &Device) -> serde_json::Value {
 }
 
 pub(crate) fn revoke(db: &Path, node: Option<&str>, name: &str) -> ExitCode {
-    let mut store = match open(db, node) {
+    let mut store = match open_existing(db, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };

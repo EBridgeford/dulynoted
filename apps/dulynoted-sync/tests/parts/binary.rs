@@ -233,3 +233,36 @@ fn sigterm_stops_run_cleanly() {
         "the daemon says it shut down: {rest:?}"
     );
 }
+
+/// `once` is "sync now": a peer it could not dial is a failure, not an up-to-date round.
+#[test]
+fn once_exits_one_when_a_peer_cannot_be_dialed() {
+    let scratch = Scratch::new("once-skip");
+    let db = scratch.at("a");
+    let peer = id_of(&db);
+    let output = bin()
+        .arg("once")
+        .arg("--db")
+        .arg(&db)
+        .arg("--peer")
+        .arg(&peer)
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .arg("--discovery")
+        .arg("off")
+        .output()
+        .expect("run once");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "nothing synced, so nothing on stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("skipped"), "{stderr}");
+}

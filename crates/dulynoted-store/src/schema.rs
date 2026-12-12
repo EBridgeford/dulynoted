@@ -21,6 +21,8 @@ pub struct Store {
     pub(crate) conn: Connection,
     pub(crate) node: String,
     pub(crate) store_id: String,
+    /// The row cap. Tests lower it instead of creating fifty thousand notes.
+    pub(crate) max_notes: usize,
 }
 
 #[cfg(unix)]
@@ -90,11 +92,22 @@ impl Store {
                 .truncate(false)
                 .mode(0o600)
                 .open(path)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            private_file(path)?;
         }
-        let conn = Connection::open(path)?;
-        configure(&conn, true)?;
-        finish(conn, node)
+        connect(path, node)
+    }
+
+    /// Open a database that must already exist. A read or a modify command uses this, so a
+    /// typo in `--db` is an error instead of a new empty store.
+    pub fn open_existing(path: &Path, node: Option<&str>) -> Result<Store, Error> {
+        if !path.exists() {
+            return Err(Error::Missing(path.to_path_buf()));
+        }
+        #[cfg(unix)]
+        if path.is_file() {
+            private_file(path)?;
+        }
+        connect(path, node)
     }
 
     /// In-memory store for tests and short-lived readers. No WAL (an in-memory database has
@@ -103,6 +116,13 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         configure(&conn, false)?;
         finish(conn, Some(node))
+    }
+
+    /// Test hook: lower the row cap so a test does not have to create [`crate::MAX_NOTES`]
+    /// notes to reach it.
+    #[doc(hidden)]
+    pub fn set_max_notes(&mut self, limit: usize) {
+        self.max_notes = limit;
     }
 
     pub fn node(&self) -> &str {
@@ -137,9 +157,27 @@ impl Store {
     }
 }
 
-fn finish(conn: Connection, node: Option<&str>) -> Result<Store, Error> {
-    conn.execute_batch(SCHEMA)?;
-    let stored = meta(&conn, "node")?;
+/// Open a connection to `path` and finish its first-run state.
+fn connect(path: &Path, node: Option<&str>) -> Result<Store, Error> {
+    let conn = Connection::open(path)?;
+    configure(&conn, true)?;
+    finish(conn, node)
+}
+
+/// The file holds transcripts: it is for this user only, however it was copied around.
+#[cfg(unix)]
+fn private_file(path: &Path) -> Result<(), Error> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn finish(mut conn: Connection, node: Option<&str>) -> Result<Store, Error> {
+    // The first open of a fresh database is a race: two processes may arrive at once. One
+    // IMMEDIATE transaction creates the schema and the meta rows, and every opener reads the
+    // node and store id back inside it, so all of them agree on whichever one won.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(SCHEMA)?;
+    let stored = meta(&tx, "node")?;
     let node = match (stored, node) {
         (Some(stored), Some(given)) => {
             if stored != given {
@@ -158,22 +196,24 @@ fn finish(conn: Connection, node: Option<&str>) -> Result<Store, Error> {
                         .to_owned(),
                 ));
             }
-            create_meta(&conn, given)?;
+            create_meta(&tx, given)?;
             given.to_owned()
         }
         (None, None) => {
             let node = hostname();
-            create_meta(&conn, &node)?;
+            create_meta(&tx, &node)?;
             node
         }
     };
-    let Some(store_id) = meta(&conn, "store")? else {
+    let Some(store_id) = meta(&tx, "store")? else {
         return Err(Error::Invalid("the database has no store id".to_owned()));
     };
+    tx.commit()?;
     Ok(Store {
         conn,
         node,
         store_id,
+        max_notes: crate::MAX_NOTES,
     })
 }
 
@@ -189,24 +229,52 @@ fn create_meta(conn: &Connection, node: &str) -> Result<(), Error> {
 
 fn configure(conn: &Connection, wal: bool) -> Result<(), Error> {
     // One batch: none of these may drift between connections.
-    let mut sql = String::from(
+    conn.execute_batch(
         "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
-    );
-    if wal {
-        sql.push_str(" PRAGMA journal_mode = WAL;");
-    }
+    )?;
     #[cfg(target_os = "macos")]
-    sql.push_str(" PRAGMA fullfsync = ON;");
-    conn.execute_batch(&sql)?;
+    conn.execute_batch("PRAGMA fullfsync = ON;")?;
     if wal {
-        let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(Error::Invalid(
-                "the journal mode could not be set to WAL".to_owned(),
-            ));
-        }
+        enable_wal(conn)?;
     }
     Ok(())
+}
+
+/// Switch the file to WAL (a no-op once it is).
+///
+/// Why the wait: on a fresh file two processes can open at the same moment, and SQLite
+/// refuses the mode change with SQLITE_BUSY while the other connection is mid-transaction,
+/// without consulting the busy timeout. The other one is switching the same file, so "wal"
+/// is the answer here whatever order they arrive in; a cold start must not fail on it.
+fn enable_wal(conn: &Connection) -> Result<(), Error> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(mode) => {
+                return Err(Error::Invalid(format!(
+                    "the journal mode is {mode:?}, not WAL"
+                )));
+            }
+            Err(error) => {
+                let busy = matches!(
+                    &error,
+                    rusqlite::Error::SqliteFailure(code, _)
+                        if matches!(
+                            code.code,
+                            rusqlite::ErrorCode::DatabaseBusy
+                                | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                );
+                if !busy || std::time::Instant::now() >= deadline {
+                    return Err(Error::Invalid(format!("the journal mode: {error}")));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
 }
 
 fn create_parent(path: &Path) -> Result<(), Error> {
@@ -356,6 +424,13 @@ pub(crate) fn read_row(conn: &Connection, id: &str) -> Result<Option<Note>, Erro
             read_note,
         )
         .optional()?)
+}
+
+/// How many note rows the database holds, tombstones included: the number the row cap
+/// counts.
+pub(crate) fn note_rows(conn: &Connection) -> Result<usize, Error> {
+    let count: i64 = conn.query_row("SELECT count(*) FROM notes", [], |row| row.get(0))?;
+    Ok(usize::try_from(count).unwrap_or(usize::MAX))
 }
 
 /// One write statement for both a new row and a changed row, built from NOTE_COLUMNS so the

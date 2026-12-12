@@ -83,7 +83,8 @@ COMMANDS:
   serve [--bind ADDR] [--proxy-protocol]
         Serve the page and the HTTP API; the address defaults to 127.0.0.1:8788.
   mcp [--tools read|triage|all]
-        Serve MCP on stdin and stdout; all tools by default.
+        Serve MCP on stdin and stdout; triage tools by default (read, plus marking
+        handled and unhandling); all adds writing and deleting.
 
   --help         Print this text.
   --version      Print the version and the build revision.
@@ -339,6 +340,12 @@ fn usage_error(message: &str) -> ExitCode {
 
 fn open(db: &Path, node: Option<&str>) -> Result<Store, String> {
     Store::open(db, node).map_err(|error| format!("{}: {error}", db.display()))
+}
+
+/// Open a database that already exists: a read or a modify must not bring a new one into
+/// being, so a typo in `--db` is an error instead of an empty success.
+fn open_existing(db: &Path, node: Option<&str>) -> Result<Store, String> {
+    Store::open_existing(db, node).map_err(|error| format!("{}: {error}", db.display()))
 }
 
 /// One name that follows the store's rule, or the sentence saying why not.
@@ -670,7 +677,9 @@ fn mcp_command(args: &[String]) -> Result<Command, String> {
         }
     }
     Ok(Command::Mcp {
-        level: level.unwrap_or(Level::All),
+        // Triage, not all: an unattended agent gets the inbox and the handled mark, but
+        // rewrite and delete are opt-in.
+        level: level.unwrap_or(Level::Triage),
     })
 }
 
