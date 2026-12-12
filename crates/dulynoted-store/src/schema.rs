@@ -249,15 +249,13 @@ fn configure(conn: &Connection, wal: bool) -> Result<(), Error> {
 fn enable_wal(conn: &Connection) -> Result<(), Error> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+        let problem = match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
             row.get::<_, String>(0)
         }) {
             Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
-            Ok(mode) => {
-                return Err(Error::Invalid(format!(
-                    "the journal mode is {mode:?}, not WAL"
-                )));
-            }
+            // SQLite answers with the mode it kept when another connection holds the file:
+            // that connection is switching the same database, so try again.
+            Ok(mode) => format!("the journal mode is {mode:?}, not WAL"),
             Err(error) => {
                 let busy = matches!(
                     &error,
@@ -268,12 +266,18 @@ fn enable_wal(conn: &Connection) -> Result<(), Error> {
                                 | rusqlite::ErrorCode::DatabaseLocked
                         )
                 );
-                if !busy || std::time::Instant::now() >= deadline {
-                    return Err(Error::Invalid(format!("the journal mode: {error}")));
+                if !busy {
+                    return Err(Error::Invalid(format!(
+                        "the journal mode could not be set to WAL: {error}"
+                    )));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                format!("the journal mode could not be set to WAL: {error}")
             }
+        };
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::Invalid(problem));
         }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
