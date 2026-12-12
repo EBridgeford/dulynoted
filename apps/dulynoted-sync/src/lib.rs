@@ -20,7 +20,6 @@ pub mod node;
 pub mod protocol;
 pub mod session;
 
-use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The one protocol this daemon speaks.
@@ -32,26 +31,5 @@ pub fn now_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(elapsed) => i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
         Err(_) => 0,
-    }
-}
-
-/// The database path when `--db` is absent: `$DULYNOTED_DB`, else
-/// `$XDG_DATA_HOME/dulynoted/notes.db`, else `~/.local/share/dulynoted/notes.db`.
-///
-/// The same lookup lives in the `dulynoted` binary. It is repeated here because this
-/// daemon must not depend on that crate (a five-line path is not worth the coupling).
-pub fn default_db_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("DULYNOTED_DB").filter(|path| !path.is_empty()) {
-        return PathBuf::from(path);
-    }
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
-        });
-    match data {
-        Some(dir) => dir.join("dulynoted").join("notes.db"),
-        None => PathBuf::from("notes.db"),
     }
 }

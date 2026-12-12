@@ -17,6 +17,8 @@
 #   j  iroh replication between two databases, and an unknown peer refused
 #   k  durability across kill -9
 #   l  no pairing code or cookie on disk, none in the logs, no note text in the logs
+#   m  one store: a shell with no --db and an empty HOME invents nothing, and a code made
+#      against the running service lands in the file it serves
 #
 # One summary line: E2E: PASS wall=Ns or E2E: FAIL ...
 set -uo pipefail
@@ -160,6 +162,15 @@ wait_http() { # <url> [curl args...]
     sleep 0.05
   done
   return 1
+}
+
+sync_id() { # <db> -> the endpoint id; the key is created the way a first daemon start does
+  local db=$1
+  "$BIN/dulynoted-sync" once --db "$db" --bind 127.0.0.1:0 --discovery off \
+    >/dev/null 2>"$TMP/sync-key.err" \
+    || fail "creating the sync key for $db" "exit 0" "$(cat "$TMP/sync-key.err")"
+  "$BIN/dulynoted-sync" id --db "$db" 2>"$TMP/sync-id.err" \
+    || fail "dulynoted-sync id ($db)" "an endpoint id" "$(cat "$TMP/sync-id.err")"
 }
 
 wait_log() { # <file> <fixed text>
@@ -600,14 +611,11 @@ ok i
 
 J_DIR="$TMP/j"
 B_DB="$J_DIR/b/notes.db"
-# `pair` is one of the commands that creates a database (reads never do) and it leaves no
-# note behind.
-"$BIN/dulynoted" --db "$B_DB" --node boxb pair seed >/dev/null 2>"$J_DIR/create-b.err" \
+# Only `init` and `serve` create a database.
+"$BIN/dulynoted" --db "$B_DB" --node boxb init >/dev/null 2>"$J_DIR/create-b.err" \
   || fail "creating database B" "exit 0" "$(cat "$J_DIR/create-b.err")"
-A_ID=$("$BIN/dulynoted-sync" id --db "$A_DB" 2>"$J_DIR/id-a.err") \
-  || fail "dulynoted-sync id (A)" "an endpoint id" "$(cat "$J_DIR/id-a.err")"
-B_ID=$("$BIN/dulynoted-sync" id --db "$B_DB" 2>"$J_DIR/id-b.err") \
-  || fail "dulynoted-sync id (B)" "an endpoint id" "$(cat "$J_DIR/id-b.err")"
+A_ID=$(sync_id "$A_DB") || fail "dulynoted-sync id (A)" "an endpoint id" "failed"
+B_ID=$(sync_id "$B_DB") || fail "dulynoted-sync id (B)" "an endpoint id" "failed"
 for id in "$A_ID" "$B_ID"; do
   [ "${#id}" -eq 64 ] || fail "a sync identity" "64 hex characters" "$id"
   case "$id" in
@@ -661,10 +669,9 @@ jq_check "$TMP/last.body" "A sees B's edit, add and delete" '
   and (.changes | map(select(.id == "g1"))[0] | .deleted == true)'
 
 C_DB="$J_DIR/c/notes.db"
-"$BIN/dulynoted" --db "$C_DB" --node boxc pair seed >/dev/null 2>"$J_DIR/create-c.err" \
+"$BIN/dulynoted" --db "$C_DB" --node boxc init >/dev/null 2>"$J_DIR/create-c.err" \
   || fail "creating database C" "exit 0" "$(cat "$J_DIR/create-c.err")"
-C_ID=$("$BIN/dulynoted-sync" id --db "$C_DB") \
-  || fail "dulynoted-sync id (C)" "an endpoint id" "failed"
+C_ID=$(sync_id "$C_DB") || fail "dulynoted-sync id (C)" "an endpoint id" "failed"
 C_SYNC_PORT=$(free_udp_port)
 "$BIN/dulynoted" --db "$A_DB" stats --json > "$J_DIR/a-stats-before.json" \
   || fail "A's stats before the stranger" "exit 0" "non-zero"
@@ -752,6 +759,74 @@ for text in "buy oat milk" "note from mcp" "edited on b" "from b" "survive kill 
   scan_absent "note text in a server log" "$text" "${LOG_FILES[@]}"
 done
 ok l
+
+# --- m. one store ----------------------------------------------------------
+
+# The incident this batch exists for: a shell with no --db (and a HOME that holds nothing)
+# must not invent a second store, and a code it makes against the running service must land
+# in the file the service serves.
+M_DIR="$TMP/m"
+M_DB="$M_DIR/deployment/notes.db"
+mkdir -p "$M_DIR/deployment" "$M_DIR/home"
+M_PORT=$(free_port)
+M_URL="http://127.0.0.1:$M_PORT"
+start_serve "$M_DB" "$M_PORT" "$TMP/m-server.log"
+wait_http "$M_URL/healthz" || fail "the one-store serve" "healthz 200" "$(cat "$TMP/m-server.log")"
+
+pair_no_db() { # <log prefix> [env pairs...]
+  local prefix=$1
+  shift
+  local rc=0
+  env -i PATH="$PATH" HOME="$M_DIR/home" "$@" "$BIN/dulynoted" pair stray \
+    >"$TMP/$prefix.out" 2>"$TMP/$prefix.err" || rc=$?
+  expect_eq "pair with no --db ($prefix)" 1 "$rc"
+  [ -s "$TMP/$prefix.out" ] \
+    && fail "pair with no --db ($prefix)" "empty stdout" "$(cat "$TMP/$prefix.out")"
+  grep -q 'does not exist' "$TMP/$prefix.err" \
+    || fail "pair with no --db ($prefix)" "a sentence about the missing database" "$(cat "$TMP/$prefix.err")"
+  grep -q '(the per-user default)' "$TMP/$prefix.err" \
+    || fail "pair with no --db ($prefix)" "the source of the path" "$(cat "$TMP/$prefix.err")"
+  [ -z "$(find "$M_DIR/home" -mindepth 1 -print -quit)" ] \
+    || fail "pair with no --db ($prefix)" "nothing under HOME" "$(find "$M_DIR/home" -mindepth 1)"
+}
+
+pair_no_db m-cleared
+# A DULYNOTED_DB in the environment selects nothing: same refusal, and no file where the
+# variable pointed.
+pair_no_db m-env DULYNOTED_DB="$M_DIR/decoy/notes.db"
+[ -e "$M_DIR/decoy/notes.db" ] \
+  && fail "DULYNOTED_DB" "no database at the variable's path" "$M_DIR/decoy/notes.db exists"
+
+# Against the file the service holds, the same command makes a code, and the code redeems.
+"$BIN/dulynoted" --db "$M_DB" pair mphone --url "$M_URL" >"$TMP/m-pair.out" 2>"$TMP/m-pair.err" \
+  || fail "pair against the served store" "exit 0" "$(cat "$TMP/m-pair.err")"
+M_CODE=$(sed -n 's/^code //p' "$TMP/m-pair.out" | head -n 1)
+[ -n "$M_CODE" ] || fail "pair against the served store" "a code line" "$(cat "$TMP/m-pair.out")"
+status=$(post_json "$M_URL/api/pair" - '{"code":"'"$M_CODE"'"}')
+expect_status "redeeming the code the served store made" 200 "$status"
+
+# stats answers which database, where the path came from and whether it is served.
+"$BIN/dulynoted" --db "$M_DB" stats --json > "$TMP/m-stats.json" \
+  || fail "stats on the served store" "exit 0" "non-zero"
+expect_eq "stats names the database" "$M_DB" "$(jq_value "$TMP/m-stats.json" .db)"
+expect_eq "stats names the source" "flag" "$(jq_value "$TMP/m-stats.json" .dbSource)"
+expect_eq "stats says it is served" "true" "$(jq_value "$TMP/m-stats.json" .served)"
+
+# A database that exists but that nothing serves refuses the code and writes no pairing row.
+N_DB="$M_DIR/unserved/notes.db"
+mkdir -p "$M_DIR/unserved"
+"$BIN/dulynoted" --db "$N_DB" init >/dev/null 2>"$TMP/m-init.err" \
+  || fail "init on a fresh path" "exit 0" "$(cat "$TMP/m-init.err")"
+rc=0
+"$BIN/dulynoted" --db "$N_DB" pair lonely >"$TMP/m-lonely.out" 2>"$TMP/m-lonely.err" || rc=$?
+expect_eq "pair against a database nothing serves" 1 "$rc"
+grep -q 'no dulynoted service is serving this database' "$TMP/m-lonely.err" \
+  || fail "pair against a database nothing serves" "the sentence naming the missing service" \
+    "$(cat "$TMP/m-lonely.err")"
+"$BIN/dulynoted" --db "$N_DB" device list --json > "$TMP/m-devices.json" \
+  || fail "device list on the unserved store" "exit 0" "non-zero"
+jq_check "$TMP/m-devices.json" "pairing against an unserved store wrote no device" 'length == 0'
+ok m
 
 RC=0
 finish

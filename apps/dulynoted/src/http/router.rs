@@ -11,7 +11,7 @@ use axum::handler::Handler;
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
-use dulynoted_store::Store;
+use dulynoted_store::{Location, Store};
 
 use super::api;
 use super::assets::{self, Assets};
@@ -72,11 +72,13 @@ impl Clone for Stores {
 }
 
 impl Stores {
-    /// A pool over the database at `path`. It opens once here so a bad database fails at startup.
-    pub fn open_file(path: impl Into<PathBuf>, node: Option<&str>) -> Result<Self, String> {
-        let path = path.into();
+    /// A pool over the database at `location`. It opens (creating when it is the service's
+    /// first start) once here so a bad database fails at startup, and the message names the
+    /// path and where it came from.
+    pub fn open_file(location: &Location, node: Option<&str>) -> Result<Self, String> {
+        let path = location.path.clone();
         let store = Store::open(&path, node)
-            .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+            .map_err(|error| format!("{}: {error}", location.describe()))?;
         Ok(Self(Arc::new(Inner {
             source: Source::File {
                 path,

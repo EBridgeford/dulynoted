@@ -3,7 +3,7 @@
 
 mod cli_support;
 
-use cli_support::{Output, TempDir, create_db, on_db, on_db_env, open, pair_code};
+use cli_support::{Output, TempDir, create_db, on_db, on_db_env, open, pair_code, serve_lock};
 use dulynoted_store::Paired;
 
 fn redeem(db: &std::path::Path, code: &str) -> Option<Paired> {
@@ -34,6 +34,8 @@ fn qr_lines(output: &Output) -> Vec<String> {
 fn pair_with_a_url_prints_the_link_and_a_qr_code_and_the_code_redeems() {
     let dir = TempDir::new("pair");
     let db = dir.db();
+    create_db(&db);
+    let _lock = serve_lock(&db);
     let output = on_db(
         &db,
         &["pair", "phone", "--url", "https://notes.example.com/"],
@@ -106,6 +108,8 @@ fn pair_with_a_url_prints_the_link_and_a_qr_code_and_the_code_redeems() {
 fn pair_twice_for_one_name_replaces_the_pending_code() {
     let dir = TempDir::new("pair-twice");
     let db = dir.db();
+    create_db(&db);
+    let _lock = serve_lock(&db);
     let first = on_db(&db, &["pair", "phone"]);
     assert_eq!(first.code, 0, "{}", first.stderr);
     let second = on_db(&db, &["pair", "phone"]);
@@ -122,6 +126,8 @@ fn pair_twice_for_one_name_replaces_the_pending_code() {
 fn a_paired_device_must_be_revoked_before_pairing_again() {
     let dir = TempDir::new("pair-paired");
     let db = dir.db();
+    create_db(&db);
+    let _lock = serve_lock(&db);
     let output = on_db(&db, &["pair", "phone"]);
     let code = pair_code(&output.stdout);
     redeem(&db, &code).expect("a live code");
@@ -148,6 +154,8 @@ fn a_paired_device_must_be_revoked_before_pairing_again() {
 fn without_a_url_only_the_code_and_an_explanation_of_url() {
     let dir = TempDir::new("pair-nourl");
     let db = dir.db();
+    create_db(&db);
+    let _lock = serve_lock(&db);
     let output = on_db(&db, &["pair", "phone"]);
     assert_eq!(output.code, 0, "{}", output.stderr);
     assert!(output.stdout.contains("device phone"), "{}", output.stdout);
@@ -164,60 +172,63 @@ fn without_a_url_only_the_code_and_an_explanation_of_url() {
         .lines()
         .find(|line| line.contains("--url"))
         .expect("a line explaining --url");
-    assert!(explanation.contains("DULYNOTED_URL"), "{explanation}");
+    // The environment names no URL: the flag is the only way to put one in the QR code.
+    assert!(!explanation.contains("DULYNOTED_URL"), "{explanation}");
     assert_eq!(redeem(&db, &code).unwrap().device, "phone");
 }
 
 #[test]
-fn the_url_comes_from_the_flag_then_the_environment() {
+fn the_url_comes_from_the_flag_only() {
     let dir = TempDir::new("pair-env");
     let db = dir.db();
+    create_db(&db);
+    let _lock = serve_lock(&db);
 
+    // A stale DULYNOTED_URL in the shell would print a link nobody can reach; it is ignored
+    // the same way DULYNOTED_DB is.
     let from_env = on_db_env(
         &db,
         &["pair", "phone"],
         &[("DULYNOTED_URL", "https://env.example.com/")],
     );
     assert_eq!(from_env.code, 0, "{}", from_env.stderr);
-    let code = pair_code(&from_env.stdout);
     assert!(
-        from_env
+        !from_env
             .stdout
-            .contains(&format!("link https://env.example.com/#pair={code}")),
+            .lines()
+            .any(|line| line.starts_with("link ")),
         "{}",
         from_env.stdout
     );
-    assert!(!qr_lines(&from_env).is_empty());
-
-    // The flag wins over the environment.
-    let both = on_db_env(
-        &db,
-        &["pair", "flag", "--url", "https://flag.example.com"],
-        &[("DULYNOTED_URL", "https://env.example.com/")],
-    );
-    assert_eq!(both.code, 0, "{}", both.stderr);
-    let code = pair_code(&both.stdout);
+    assert!(!from_env.stdout.contains("#pair="), "{}", from_env.stdout);
     assert!(
-        both.stdout
+        !from_env.stdout.contains('\u{2588}') && !from_env.stdout.contains('\u{2580}'),
+        "no QR code either: {}",
+        from_env.stdout
+    );
+
+    let flagged = on_db(
+        &db,
+        &["pair", "tablet", "--url", "https://flag.example.com"],
+    );
+    assert_eq!(flagged.code, 0, "{}", flagged.stderr);
+    let code = pair_code(&flagged.stdout);
+    assert!(
+        flagged
+            .stdout
             .contains(&format!("link https://flag.example.com/#pair={code}")),
         "{}",
-        both.stdout
+        flagged.stdout
     );
-
-    // A bad environment URL is a runtime error naming the variable.
-    let bad = on_db_env(
-        &db,
-        &["pair", "phone"],
-        &[("DULYNOTED_URL", "http://example.com")],
-    );
-    assert_eq!(bad.code, 1, "{}", bad.stdout);
-    assert!(bad.stderr.contains("DULYNOTED_URL"), "{}", bad.stderr);
+    assert!(!qr_lines(&flagged).is_empty());
 }
 
 #[test]
 fn the_ttl_is_printed_and_gates_the_code() {
     let dir = TempDir::new("pair-ttl");
     let db = dir.db();
+    create_db(&db);
+    let _lock = serve_lock(&db);
 
     let short = on_db(&db, &["pair", "phone", "--ttl-minutes", "1"]);
     assert_eq!(short.code, 0, "{}", short.stderr);
@@ -248,6 +259,7 @@ fn device_list_and_revoke() {
     let dir = TempDir::new("device");
     let db = dir.db();
     create_db(&db);
+    let _lock = serve_lock(&db);
 
     let empty = on_db(&db, &["device", "list"]);
     assert_eq!(empty.code, 0, "{}", empty.stderr);
@@ -299,6 +311,46 @@ fn device_list_and_revoke() {
         "{}",
         missing.stderr
     );
+}
+
+/// The incident, in one test: a store that exists but that nothing serves can never redeem
+/// a code, so `pair` refuses and leaves no pairing row behind.
+#[test]
+fn pair_refuses_a_database_nobody_serves_and_writes_no_pairing() {
+    let dir = TempDir::new("pair-unserved");
+    let db = dir.db();
+    create_db(&db);
+
+    let output = on_db(&db, &["pair", "phone"]);
+    assert_eq!(output.code, 1, "{}", output.stdout);
+    assert!(output.stdout.is_empty(), "{}", output.stdout);
+    assert_eq!(output.stderr.lines().count(), 1, "{}", output.stderr);
+    assert!(
+        output.stderr.contains(&format!("{} (--db)", db.display())),
+        "{}",
+        output.stderr
+    );
+    assert!(
+        output
+            .stderr
+            .contains("no dulynoted service is serving this database"),
+        "{}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("start the service, or pass --db"),
+        "{}",
+        output.stderr
+    );
+    assert_eq!(open(&db).pairing_rows().unwrap(), 0, "no pairing row");
+
+    // Under a held lock the same command writes the row.
+    {
+        let _lock = serve_lock(&db);
+        let served = on_db(&db, &["pair", "phone"]);
+        assert_eq!(served.code, 0, "{}", served.stderr);
+    }
+    assert_eq!(open(&db).pairing_rows().unwrap(), 1);
 }
 
 #[test]

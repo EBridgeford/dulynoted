@@ -1,24 +1,23 @@
 //! The note commands: reads from the store and writes tagged with origin "cli".
 use std::io::Read;
-use std::path::Path;
 use std::process::ExitCode;
 
-use dulynoted_store::{Changed, Delete, Note, Put, SetHandled, Status};
+use dulynoted_store::{Changed, Delete, Location, Note, Put, SetHandled, Status};
 
-use super::{emit, emit_json, fail, open, open_existing};
+use super::{emit, emit_json, fail, open_existing};
 use crate::{cursor_format, cursor_parse, iso8601, new_note_id, now_ms};
 
 /// Who a write from this command line is attributed to.
 const ORIGIN: &str = "cli";
 
 pub(crate) fn list(
-    db: &Path,
+    location: &Location,
     node: Option<&str>,
     status: Status,
     limit: usize,
     json: bool,
 ) -> ExitCode {
-    let store = match open_existing(db, node) {
+    let store = match open_existing(location, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -32,8 +31,8 @@ pub(crate) fn list(
     }
 }
 
-pub(crate) fn show(db: &Path, node: Option<&str>, id: &str, json: bool) -> ExitCode {
-    let store = match open_existing(db, node) {
+pub(crate) fn show(location: &Location, node: Option<&str>, id: &str, json: bool) -> ExitCode {
+    let store = match open_existing(location, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -48,12 +47,19 @@ pub(crate) fn show(db: &Path, node: Option<&str>, id: &str, json: bool) -> ExitC
     }
 }
 
-pub(crate) fn add(db: &Path, node: Option<&str>, id: Option<&str>, words: &[String]) -> ExitCode {
+pub(crate) fn add(
+    location: &Location,
+    node: Option<&str>,
+    id: Option<&str>,
+    words: &[String],
+) -> ExitCode {
     let text = match content(words) {
         Ok(text) => text,
         Err(message) => return fail(&message),
     };
-    let mut store = match open(db, node) {
+    // Adding opens an existing database like every other command: a note written into a
+    // store the service never opens is the incident this exists to prevent.
+    let mut store = match open_existing(location, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -68,12 +74,17 @@ pub(crate) fn add(db: &Path, node: Option<&str>, id: Option<&str>, words: &[Stri
     report(store.put(&id, &text, now, ORIGIN, now), &id)
 }
 
-pub(crate) fn edit(db: &Path, node: Option<&str>, id: &str, words: &[String]) -> ExitCode {
+pub(crate) fn edit(
+    location: &Location,
+    node: Option<&str>,
+    id: &str,
+    words: &[String],
+) -> ExitCode {
     let text = match content(words) {
         Ok(text) => text,
         Err(message) => return fail(&message),
     };
-    let mut store = match open_existing(db, node) {
+    let mut store = match open_existing(location, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -91,8 +102,8 @@ fn report(outcome: Result<Put, dulynoted_store::Error>, id: &str) -> ExitCode {
     }
 }
 
-pub(crate) fn delete(db: &Path, node: Option<&str>, id: &str) -> ExitCode {
-    let mut store = match open_existing(db, node) {
+pub(crate) fn delete(location: &Location, node: Option<&str>, id: &str) -> ExitCode {
+    let mut store = match open_existing(location, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -104,8 +115,13 @@ pub(crate) fn delete(db: &Path, node: Option<&str>, id: &str) -> ExitCode {
     }
 }
 
-pub(crate) fn handle(db: &Path, node: Option<&str>, id: &str, outcome: Option<&str>) -> ExitCode {
-    let mut store = match open_existing(db, node) {
+pub(crate) fn handle(
+    location: &Location,
+    node: Option<&str>,
+    id: &str,
+    outcome: Option<&str>,
+) -> ExitCode {
+    let mut store = match open_existing(location, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -119,8 +135,8 @@ pub(crate) fn handle(db: &Path, node: Option<&str>, id: &str, outcome: Option<&s
     }
 }
 
-pub(crate) fn unhandle(db: &Path, node: Option<&str>, id: &str) -> ExitCode {
-    let mut store = match open_existing(db, node) {
+pub(crate) fn unhandle(location: &Location, node: Option<&str>, id: &str) -> ExitCode {
+    let mut store = match open_existing(location, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -133,13 +149,13 @@ pub(crate) fn unhandle(db: &Path, node: Option<&str>, id: &str) -> ExitCode {
 }
 
 pub(crate) fn changes(
-    db: &Path,
+    location: &Location,
     node: Option<&str>,
     after: Option<&str>,
     limit: usize,
     json: bool,
 ) -> ExitCode {
-    let store = match open_existing(db, node) {
+    let store = match open_existing(location, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -180,8 +196,8 @@ pub(crate) fn changes(
     emit(&out)
 }
 
-pub(crate) fn stats(db: &Path, node: Option<&str>, json: bool) -> ExitCode {
-    let store = match open_existing(db, node) {
+pub(crate) fn stats(location: &Location, node: Option<&str>, json: bool) -> ExitCode {
+    let store = match open_existing(location, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
@@ -189,6 +205,14 @@ pub(crate) fn stats(db: &Path, node: Option<&str>, json: bool) -> ExitCode {
         Ok(stats) => stats,
         Err(error) => return fail(&error.to_string()),
     };
+    // Which database this is, and whether a service is holding it: the two questions a
+    // person asks when a pairing code or a note seems to have gone missing.
+    let served = match dulynoted_store::served(&location.path) {
+        Ok(served) => served,
+        Err(error) => return fail(&format!("{}: {error}", location.describe())),
+    };
+    let db = location.path.display().to_string();
+    let source = location.source.sentence();
     if json {
         return emit_json(&serde_json::json!({
             "total": stats.total,
@@ -198,6 +222,9 @@ pub(crate) fn stats(db: &Path, node: Option<&str>, json: bool) -> ExitCode {
             "headRev": stats.head_rev,
             "node": &stats.node,
             "storeId": &stats.store_id,
+            "db": db,
+            "dbSource": location.source.key(),
+            "served": served,
         }));
     }
     let total = stats.total;
@@ -207,8 +234,9 @@ pub(crate) fn stats(db: &Path, node: Option<&str>, json: bool) -> ExitCode {
     let head_rev = stats.head_rev;
     let node = &stats.node;
     let store_id = &stats.store_id;
+    let served = if served { "yes" } else { "no" };
     emit(&format!(
-        "total     {total}\nunhandled {unhandled}\nhandled   {handled}\ndeleted   {deleted}\nhead rev  {head_rev}\nnode      {node}\nstore     {store_id}\n"
+        "total     {total}\nunhandled {unhandled}\nhandled   {handled}\ndeleted   {deleted}\nhead rev  {head_rev}\nnode      {node}\nstore     {store_id}\ndatabase {db}\nsource {source}\nserved {served}\n"
     ))
 }
 

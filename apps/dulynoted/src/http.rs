@@ -22,12 +22,19 @@ pub use router::{AppState, Stores, router};
 pub use server::{Running, ServerConfig, start};
 
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
+
+use dulynoted_store::{Location, ServeLock};
+
+/// How long `serve` keeps retrying the lock: `pair`'s probe holds it for the instant of a
+/// check, so losing the race must not fail a service that is starting.
+const LOCK_RETRIES: u32 = 40;
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 /// Serve until SIGINT or SIGTERM. The address must be loopback: the public side is the tunnel.
 pub fn serve(
-    db: &Path,
+    location: &Location,
     node: Option<&str>,
     bind: &str,
     proxy_protocol: bool,
@@ -41,12 +48,17 @@ pub fn serve(
             addr.ip()
         ));
     }
+    // Open once here so a database that cannot be opened or created fails at startup instead of
+    // on the first visitor's request; the pool keeps that connection for reuse. The service is
+    // one of the two things that create a database (the other is `init`).
+    let stores = Stores::open_file(location, node)?;
+    // One service per database, held for the whole lifetime: a second one would write to the
+    // same file behind this one's back. The kernel drops the lock when the process ends, so
+    // there is no pid file to go stale.
+    let _lock = acquire_lock(location)?;
     if let Some(line) = no_proxy_notice(proxy_protocol) {
         eprintln!("{line}");
     }
-    // Open once here so a database that cannot be opened or created fails at startup instead of
-    // on the first visitor's request; the pool keeps that connection for reuse.
-    let stores = Stores::open_file(db, node)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -62,6 +74,24 @@ pub fn serve(
         running.stop().await;
         Ok(())
     })
+}
+
+/// Take the service's lock, retrying briefly: `pair` probes the same lock and holds it for
+/// the instant of the check, so a collision with a starting service resolves itself.
+fn acquire_lock(location: &Location) -> Result<ServeLock, String> {
+    let mut attempt = 0;
+    loop {
+        match ServeLock::acquire(&location.path) {
+            Ok(lock) => return Ok(lock),
+            // Only "another service has it" is worth waiting out: a permission problem will
+            // not fix itself.
+            Err(dulynoted_store::Error::ServeBusy { .. }) if attempt < LOCK_RETRIES => {
+                attempt += 1;
+                std::thread::sleep(LOCK_RETRY_DELAY);
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
 }
 
 /// The one-line notice for `serve` without `--proxy-protocol`: every visitor is then the
@@ -103,15 +133,20 @@ async fn wait_for_stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dulynoted_store::Source;
+
+    fn location(path: &str) -> Location {
+        Location::new(path, Source::Flag)
+    }
 
     #[test]
     fn a_non_loopback_address_is_refused_before_the_database_is_touched() {
-        let missing = Path::new("/nonexistent/dulynoted/never-created.db");
-        let error = serve(missing, None, "0.0.0.0:8788", false).expect_err("refused");
+        let missing = "/nonexistent/dulynoted/never-created.db";
+        let error = serve(&location(missing), None, "0.0.0.0:8788", false).expect_err("refused");
         assert!(error.contains("loopback"), "{error}");
-        let error = serve(missing, None, "[::]:8788", false).expect_err("refused");
+        let error = serve(&location(missing), None, "[::]:8788", false).expect_err("refused");
         assert!(error.contains("loopback"), "{error}");
-        assert!(!missing.exists());
+        assert!(!std::path::Path::new(missing).exists());
     }
 
     #[test]
@@ -124,8 +159,8 @@ mod tests {
 
     #[test]
     fn an_unparsable_address_is_refused() {
-        let missing = Path::new("/nonexistent/dulynoted/never-created.db");
-        let error = serve(missing, None, "localhost:8788", false).expect_err("refused");
+        let missing = "/nonexistent/dulynoted/never-created.db";
+        let error = serve(&location(missing), None, "localhost:8788", false).expect_err("refused");
         assert!(error.contains("127.0.0.1:8788"), "{error}");
     }
 }

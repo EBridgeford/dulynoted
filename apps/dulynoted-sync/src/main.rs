@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use dulynoted_store::Store;
+use dulynoted_store::{Location, Store};
 use dulynoted_sync::config::{self, Command, Config, Parsed, Peer};
 use dulynoted_sync::node::{self, SharedStore};
 use dulynoted_sync::session::Report;
@@ -29,9 +29,10 @@ fn main() {
         }
         Parsed::Version => {
             println!(
-                "dulynoted-sync {} rev={}",
+                "dulynoted-sync {} rev={} db={}",
                 env!("CARGO_PKG_VERSION"),
-                option_env!("DULYNOTED_REV").unwrap_or("unknown")
+                option_env!("DULYNOTED_REV").unwrap_or("unknown"),
+                dulynoted_store::built_in_default().unwrap_or("per-user")
             );
             0
         }
@@ -47,15 +48,24 @@ fn main() {
 }
 
 fn run(config: &Config) -> Result<i32, String> {
+    let location = resolve_db(config)?;
     match config.command {
+        // `id` only reads: minting a key here is how a shell in a stale environment would
+        // produce an endpoint id the daemon never presents, so the daemon creates it instead.
         Command::Id => {
-            let key = node::load_or_create_key(&node::key_path(&config.db))?;
+            let key = node::load_key(&node::key_path(&location.path))?;
             println!("{}", key.public());
             Ok(0)
         }
-        Command::Run => block_on(run_loop(config)),
-        Command::Once => block_on(once(config)),
+        Command::Run => block_on(run_loop(config, &location)),
+        Command::Once => block_on(once(config, &location)),
     }
+}
+
+/// The database this process uses: `--db`, else this build's default, else the per-user
+/// default. The `dulynoted` binary resolves it with the same function.
+fn resolve_db(config: &Config) -> Result<Location, String> {
+    dulynoted_store::locate(config.db.clone()).map_err(|error| error.to_string())
 }
 
 fn block_on(future: impl std::future::Future<Output = Result<i32, String>>) -> Result<i32, String> {
@@ -66,23 +76,34 @@ fn block_on(future: impl std::future::Future<Output = Result<i32, String>>) -> R
     runtime.block_on(future)
 }
 
-fn open_store(config: &Config) -> Result<SharedStore, String> {
-    let store = Store::open(&config.db, config.node.as_deref())
-        .map_err(|error| format!("open {}: {error}", config.db.display()))?;
+/// Open the existing database. The service creates it (and `dulynoted init` does too); a
+/// daemon that invented one beside its key would replicate a store nobody reads.
+fn open_store(config: &Config, location: &Location) -> Result<SharedStore, String> {
+    let store =
+        Store::open_existing(&location.path, config.node.as_deref()).map_err(
+            |error| match error {
+                dulynoted_store::Error::Missing(_) => location.missing(),
+                other => format!("{}: {other}", location.describe()),
+            },
+        )?;
     Ok(Arc::new(std::sync::Mutex::new(store)))
 }
 
-async fn endpoint_for(config: &Config) -> Result<(iroh::Endpoint, SharedStore), String> {
-    let store = open_store(config)?;
-    let key = node::load_or_create_key(&node::key_path(&config.db))?;
+async fn endpoint_for(
+    config: &Config,
+    location: &Location,
+) -> Result<(iroh::Endpoint, SharedStore), String> {
+    // The database first: `run`/`once` create the key only beside a store that exists.
+    let store = open_store(config, location)?;
+    let key = node::load_or_create_key(&node::key_path(&location.path))?;
     let endpoint = node::bind(key, config.discovery, config.bind).await?;
     Ok((endpoint, store))
 }
 
 /// `run`: answer the allowlisted peers forever, and every interval dial each peer that can
 /// be reached.
-async fn run_loop(config: &Config) -> Result<i32, String> {
-    let (endpoint, store) = endpoint_for(config).await?;
+async fn run_loop(config: &Config, location: &Location) -> Result<i32, String> {
+    let (endpoint, store) = endpoint_for(config, location).await?;
     let allowed = config.peers.iter().map(|peer| peer.id).collect();
     let router = node::serve(&endpoint, store.clone(), allowed);
     let listening = node::bound_addr(&endpoint)
@@ -139,8 +160,8 @@ async fn run_loop(config: &Config) -> Result<i32, String> {
 }
 
 /// `once`: one round, one stdout line per synced peer, exit 1 if any failed.
-async fn once(config: &Config) -> Result<i32, String> {
-    let (endpoint, store) = endpoint_for(config).await?;
+async fn once(config: &Config, location: &Location) -> Result<i32, String> {
+    let (endpoint, store) = endpoint_for(config, location).await?;
     let mut failed = 0;
     for peer in &config.peers {
         if !peer.dialable(config.discovery) {

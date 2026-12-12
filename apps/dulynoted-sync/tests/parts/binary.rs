@@ -12,8 +12,11 @@ use crate::support::{EPOCH, Scratch, create, open};
 
 fn bin() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dulynoted-sync"));
-    // The child must not pick up a database from the machine running the tests.
-    command.env_remove("DULYNOTED_DB");
+    // The child must not pick up a database (or a home directory) from the machine running
+    // the tests: every test either passes --db or asserts that nothing is created.
+    for key in ["DULYNOTED_DB", "DULYNOTED_URL", "XDG_DATA_HOME", "HOME"] {
+        command.env_remove(key);
+    }
     command
 }
 
@@ -50,10 +53,18 @@ fn free_udp_port() -> u16 {
     socket.local_addr().expect("local address").port()
 }
 
+/// The key is the daemon's to create; `id` only reads it.
+fn create_key(db: &Path) {
+    let key = dulynoted_sync::node::load_or_create_key(&dulynoted_sync::node::key_path(db))
+        .expect("create the sync key");
+    drop(key);
+}
+
 #[test]
 fn id_prints_the_same_valid_endpoint_id_twice() {
     let scratch = Scratch::new("cli-id");
     let db = scratch.db();
+    create_key(&db);
     let first = id_of(&db);
     assert!(
         first.parse::<iroh::EndpointId>().is_ok(),
@@ -66,13 +77,99 @@ fn id_prints_the_same_valid_endpoint_id_twice() {
 }
 
 #[test]
-fn version_names_the_build() {
+fn version_names_the_build_and_its_database_default() {
     let output = bin().arg("--version").output().expect("run --version");
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).expect("utf8");
     let text = text.trim();
     assert!(text.starts_with("dulynoted-sync "), "{text}");
     assert!(text.contains(" rev="), "{text}");
+    let suffix = match dulynoted_store::built_in_default() {
+        Some(path) => format!(" db={path}"),
+        None => " db=per-user".to_owned(),
+    };
+    assert!(text.ends_with(&suffix), "{text}");
+}
+
+#[test]
+fn id_without_a_key_exits_one_and_creates_nothing() {
+    let scratch = Scratch::new("id-nokey");
+    let db = scratch.db();
+    let key = dulynoted_sync::node::key_path(&db);
+    let output = bin()
+        .arg("id")
+        .arg("--db")
+        .arg(&db)
+        .output()
+        .expect("run id");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr.clone()).expect("utf8");
+    assert!(
+        stderr.contains(&key.display().to_string()),
+        "the sentence names the key path: {stderr}"
+    );
+    assert!(
+        stderr.contains("dulynoted-sync run"),
+        "the sentence names what creates it: {stderr}"
+    );
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(!key.exists(), "id created {}", key.display());
+    assert!(!db.exists(), "id created {}", db.display());
+    assert!(
+        !db.parent().expect("state dir").exists(),
+        "id created the state directory"
+    );
+}
+
+#[test]
+fn id_without_a_database_or_a_home_creates_nothing_anywhere() {
+    let scratch = Scratch::new("id-noenv");
+    let output = bin()
+        .arg("id")
+        .current_dir(&scratch.path)
+        .output()
+        .expect("run id");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr.clone()).expect("utf8");
+    assert!(
+        stderr.contains("no database: pass --db PATH"),
+        "a cleared environment names no database: {stderr}"
+    );
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let entries: Vec<String> = std::fs::read_dir(&scratch.path)
+        .expect("read the scratch dir")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, Vec::<String>::new(), "nothing was created");
+}
+
+#[test]
+fn run_and_once_refuse_a_missing_database() {
+    let scratch = Scratch::new("missing-db");
+    let db = scratch.at("gone");
+    for command in ["run", "once"] {
+        let output = bin()
+            .arg(command)
+            .arg("--db")
+            .arg(&db)
+            .arg("--bind")
+            .arg("127.0.0.1:0")
+            .arg("--discovery")
+            .arg("off")
+            .output()
+            .expect("run the daemon");
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        let stderr = String::from_utf8(output.stderr).expect("utf8");
+        assert_eq!(stderr.lines().count(), 1, "{command}: {stderr}");
+        assert!(
+            stderr.contains(&db.display().to_string()),
+            "{command}: {stderr}"
+        );
+        assert!(stderr.contains("does not exist"), "{command}: {stderr}");
+        assert!(stderr.contains("dulynoted init"), "{command}: {stderr}");
+        assert!(!db.exists(), "{command} created {}", db.display());
+    }
 }
 
 #[test]
@@ -93,6 +190,10 @@ fn run_and_once_replicate_between_two_processes() {
         let mut a = open(&a_db, "amd");
         create(&mut a, "n1", "written on amd", EPOCH);
     }
+    // Both databases must exist before the daemon touches them; the keys are the daemon's.
+    drop(open(&b_db, "amd"));
+    create_key(&a_db);
+    create_key(&b_db);
     let a_id = id_of(&a_db);
     let b_id = id_of(&b_db);
     assert!((a_id.parse::<iroh::EndpointId>()).is_ok());
@@ -102,6 +203,7 @@ fn run_and_once_replicate_between_two_processes() {
     // A binds a port it chose, so B can be handed the address (a bind to :0 would be
     // listenable but not dialable).
     let port = free_udp_port();
+    let once_port = free_udp_port();
     let child = bin()
         .arg("run")
         .arg("--db")
@@ -153,6 +255,8 @@ fn run_and_once_replicate_between_two_processes() {
         .arg("once")
         .arg("--db")
         .arg(&b_db)
+        .arg("--bind")
+        .arg(format!("127.0.0.1:{once_port}"))
         .arg("--discovery")
         .arg("off")
         .arg("--peer")
@@ -199,6 +303,7 @@ fn signal(pid: u32, name: &str) -> bool {
 fn sigterm_stops_run_cleanly() {
     let scratch = Scratch::new("signal");
     let db = scratch.at("a");
+    drop(open(&db, "amd"));
     let port = free_udp_port();
     let child = bin()
         .arg("run")
@@ -238,6 +343,8 @@ fn sigterm_stops_run_cleanly() {
 fn once_exits_one_when_a_peer_cannot_be_dialed() {
     let scratch = Scratch::new("once-skip");
     let db = scratch.at("a");
+    drop(open(&db, "amd"));
+    create_key(&db);
     let peer = id_of(&db);
     let output = bin()
         .arg("once")

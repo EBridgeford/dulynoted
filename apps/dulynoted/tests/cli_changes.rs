@@ -14,6 +14,7 @@ fn cursor_of(store: &dulynoted_store::Store) -> String {
 fn changes_prints_rows_and_the_new_cursor() {
     let dir = TempDir::new("changes");
     let db = dir.db();
+    create_db(&db);
     let first = add(&db, "one");
     let second = add(&db, "two");
     assert_eq!(on_db(&db, &["delete", &first]).code, 0);
@@ -62,6 +63,7 @@ fn changes_prints_rows_and_the_new_cursor() {
 fn changes_after_a_cursor_returns_only_later_rows() {
     let dir = TempDir::new("changes-after");
     let db = dir.db();
+    create_db(&db);
     add(&db, "one");
     let second = add(&db, "two");
 
@@ -98,6 +100,7 @@ fn changes_after_a_cursor_returns_only_later_rows() {
 fn a_cursor_that_does_not_belong_here_says_to_start_again() {
     let dir = TempDir::new("changes-bad");
     let db = dir.db();
+    create_db(&db);
     add(&db, "one");
     let store = open(&db);
     let store_id = store.store_id().to_owned();

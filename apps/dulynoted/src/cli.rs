@@ -9,10 +9,10 @@ mod notes;
 mod pair;
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use dulynoted_store::{Status, Store, valid_name};
+use dulynoted_store::{Location, Status, Store, valid_name};
 
 use crate::mcp::Level;
 
@@ -39,11 +39,17 @@ USAGE:
   dulynoted [--db PATH] [--node NAME] <command>
 
 GLOBAL OPTIONS (before the command):
-  --db PATH      Database file; default $DULYNOTED_DB, else
-                 ${XDG_DATA_HOME:-$HOME/.local/share}/dulynoted/notes.db
+  --db PATH      Database file. Without it: the path this build was compiled with, else
+                 ${XDG_DATA_HOME:-$HOME/.local/share}/dulynoted/notes.db. No environment
+                 variable selects the database.
   --node NAME    Name this machine in every write; a database remembers its node
 
+Only `serve` and `init` create a database; every other command opens one that exists.
+
 COMMANDS:
+  init
+        Create an empty database at the resolved path, named by --node. Prints
+        created <path>; refuses a path where a database already exists.
   list [--status unhandled|handled|all] [--limit N] [--json]
         Print live notes, one block each: id, created time (UTC), origin, handled state
         and outcome, text. Status defaults to unhandled and limit to 20; --json prints
@@ -67,11 +73,13 @@ COMMANDS:
         (<store id>-<rev>). A cursor from another database, or one ahead of it, must be
         dropped: run again without --after.
   stats [--json]
-        Print the note counters, the change counter, the node and the store id.
+        Print the note counters, the change counter, the node, the store id, the database
+        path and where it came from, and whether a service is serving it.
   pair NAME [--url URL] [--ttl-minutes N]
-        Make a one-time pairing code for a device named NAME. The URL comes from --url or
-        $DULYNOTED_URL and must start with https:// or be loopback http; with it, the
-        page link and its QR code are printed too. N is 1 to 60 and defaults to 10.
+        Make a one-time pairing code for a device named NAME. A running `serve` must hold
+        this database, or the code could never be redeemed. The URL comes from --url only
+        and must start with https:// or be loopback http; with it, the page link and its QR
+        code are printed too. N is 1 to 60 and defaults to 10.
   device list [--json]
         Print paired devices: name, created time, last seen.
   device revoke NAME
@@ -99,6 +107,7 @@ pub struct Invocation {
 pub enum Command {
     Help,
     Version,
+    Init,
     List {
         status: Status,
         limit: usize,
@@ -154,11 +163,12 @@ pub enum Command {
     },
 }
 
-/// The one line `--version` prints. The revision is baked in by the package build; a plain
-/// `cargo build` has no revision and says so.
+/// The one line `--version` prints. The revision and the database default are baked in by
+/// the package build; a plain `cargo build` has neither and says so.
 pub fn version_line() -> String {
     let revision = option_env!("DULYNOTED_REV").unwrap_or("unknown");
-    format!("dulynoted {VERSION} rev={revision}")
+    let db = dulynoted_store::built_in_default().unwrap_or("per-user");
+    format!("dulynoted {VERSION} rev={revision} db={db}")
 }
 
 /// Read the process arguments, parse them and run the command. Only this function and the
@@ -226,6 +236,12 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             "handle" => handle_command(tail)?,
             "unhandle" => unhandle_command(tail)?,
             "changes" => changes_command(tail)?,
+            "init" => {
+                if !tail.is_empty() {
+                    return Err("init takes no arguments".to_owned());
+                }
+                Command::Init
+            }
             "stats" => Command::Stats {
                 json: json_flag(tail, "stats")?,
             },
@@ -261,38 +277,86 @@ fn alone(
 /// Runs one parsed invocation.
 fn run(invocation: Invocation) -> ExitCode {
     let Invocation { db, node, command } = invocation;
-    let db = db.unwrap_or_else(crate::default_db_path);
     let node = node.as_deref();
     match command {
         Command::Help => emit(USAGE),
         Command::Version => emit(&format!("{}\n", version_line())),
+        Command::Init => init(db, node),
+        command => {
+            let location = match locate(db) {
+                Ok(location) => location,
+                Err(message) => return fail(&message),
+            };
+            run_at(&location, node, command)
+        }
+    }
+}
+
+/// The database this invocation uses: `--db`, else this build's default, else the per-user
+/// default. A build with neither and a process with no home gets a sentence, not a guess.
+fn locate(flag: Option<PathBuf>) -> Result<Location, String> {
+    dulynoted_store::locate(flag).map_err(|error| error.to_string())
+}
+
+/// `init`: create the database, and print where. Refusing to overwrite is the point: a
+/// second store at a path that already holds one is how a person loses track of which is
+/// which.
+fn init(flag: Option<PathBuf>, node: Option<&str>) -> ExitCode {
+    let location = match locate(flag) {
+        Ok(location) => location,
+        Err(message) => return fail(&message),
+    };
+    if location.path.exists() {
+        return fail(&format!(
+            "{}: a database already exists",
+            location.path.display()
+        ));
+    }
+    let store = match Store::open(&location.path, node) {
+        Ok(store) => store,
+        Err(error) => return fail(&format!("{}: {error}", location.describe())),
+    };
+    // A fresh store is empty; reading its counters proves the file really opened.
+    match store.stats() {
+        Ok(_) => emit(&format!("created {}\n", location.path.display())),
+        Err(error) => fail(&format!("{}: {error}", location.describe())),
+    }
+}
+
+/// Run a command against the resolved database.
+fn run_at(location: &Location, node: Option<&str>, command: Command) -> ExitCode {
+    match command {
+        // `run` answers these before it resolves a database; the arms keep the match whole.
+        Command::Help => emit(USAGE),
+        Command::Version => emit(&format!("{}\n", version_line())),
+        Command::Init => init(Some(location.path.clone()), node),
         Command::List {
             status,
             limit,
             json,
-        } => notes::list(&db, node, status, limit, json),
-        Command::Show { id, json } => notes::show(&db, node, &id, json),
-        Command::Add { id, words } => notes::add(&db, node, id.as_deref(), &words),
-        Command::Edit { id, words } => notes::edit(&db, node, &id, &words),
-        Command::Delete { id } => notes::delete(&db, node, &id),
-        Command::Handle { id, outcome } => notes::handle(&db, node, &id, outcome.as_deref()),
-        Command::Unhandle { id } => notes::unhandle(&db, node, &id),
+        } => notes::list(location, node, status, limit, json),
+        Command::Show { id, json } => notes::show(location, node, &id, json),
+        Command::Add { id, words } => notes::add(location, node, id.as_deref(), &words),
+        Command::Edit { id, words } => notes::edit(location, node, &id, &words),
+        Command::Delete { id } => notes::delete(location, node, &id),
+        Command::Handle { id, outcome } => notes::handle(location, node, &id, outcome.as_deref()),
+        Command::Unhandle { id } => notes::unhandle(location, node, &id),
         Command::Changes { after, limit, json } => {
-            notes::changes(&db, node, after.as_deref(), limit, json)
+            notes::changes(location, node, after.as_deref(), limit, json)
         }
-        Command::Stats { json } => notes::stats(&db, node, json),
+        Command::Stats { json } => notes::stats(location, node, json),
         Command::Pair {
             name,
             url,
             ttl_minutes,
-        } => pair::run(&db, node, &name, url, ttl_minutes),
-        Command::DeviceList { json } => device::list(&db, node, json),
-        Command::DeviceRevoke { name } => device::revoke(&db, node, &name),
+        } => pair::run(location, node, &name, url, ttl_minutes),
+        Command::DeviceList { json } => device::list(location, node, json),
+        Command::DeviceRevoke { name } => device::revoke(location, node, &name),
         Command::Serve {
             bind,
             proxy_protocol,
-        } => result(crate::http::serve(&db, node, &bind, proxy_protocol)),
-        Command::Mcp { level } => result(crate::mcp::serve(&db, node, level)),
+        } => result(crate::http::serve(location, node, &bind, proxy_protocol)),
+        Command::Mcp { level } => result(crate::mcp::serve(location, node, level)),
     }
 }
 
@@ -334,14 +398,14 @@ fn usage_error(message: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-fn open(db: &Path, node: Option<&str>) -> Result<Store, String> {
-    Store::open(db, node).map_err(|error| format!("{}: {error}", db.display()))
-}
-
-/// Open a database that already exists: a read or a modify must not bring a new one into
-/// being, so a typo in `--db` is an error instead of an empty success.
-fn open_existing(db: &Path, node: Option<&str>) -> Result<Store, String> {
-    Store::open_existing(db, node).map_err(|error| format!("{}: {error}", db.display()))
+/// Open a database that already exists: only `serve` and `init` create one, so a typo in
+/// `--db` is an error instead of an empty success at a path nobody meant. The sentence names
+/// the path and where it came from, because a wrong path is the mistake worth making loud.
+fn open_existing(location: &Location, node: Option<&str>) -> Result<Store, String> {
+    Store::open_existing(&location.path, node).map_err(|error| match error {
+        dulynoted_store::Error::Missing(_) => location.missing(),
+        other => format!("{}: {other}", location.describe()),
+    })
 }
 
 /// One name that follows the store's rule, or the sentence saying why not.
@@ -1116,13 +1180,14 @@ mod tests {
     }
 
     #[test]
-    fn the_version_line_names_the_version_and_revision() {
+    fn the_version_line_names_the_version_the_revision_and_the_database() {
         let line = version_line();
         assert_eq!(
             line,
             format!(
-                "dulynoted {VERSION} rev={}",
-                option_env!("DULYNOTED_REV").unwrap_or("unknown")
+                "dulynoted {VERSION} rev={} db={}",
+                option_env!("DULYNOTED_REV").unwrap_or("unknown"),
+                dulynoted_store::built_in_default().unwrap_or("per-user")
             )
         );
         assert!(
@@ -1130,6 +1195,7 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("rev= "), "{line}");
+        assert!(line.contains(" db="), "{line}");
     }
 
     #[test]

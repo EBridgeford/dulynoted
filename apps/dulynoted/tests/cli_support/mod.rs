@@ -20,17 +20,27 @@ pub struct Output {
 
 /// Run `dulynoted` with no extra environment and a closed stdin.
 pub fn cli(args: &[&str]) -> Output {
-    run(args, &[], "")
+    run(args, &[], "", None)
+}
+
+/// Run `dulynoted` from `cwd`: the working directory must not become the database's home.
+pub fn cli_in(cwd: &Path, args: &[&str]) -> Output {
+    run(args, &[], "", Some(cwd))
+}
+
+/// Run `dulynoted` from `cwd` with the given environment set.
+pub fn cli_in_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    run(args, env, "", Some(cwd))
 }
 
 /// Run `dulynoted` with the given environment set.
 pub fn cli_env(args: &[&str], env: &[(&str, &str)]) -> Output {
-    run(args, env, "")
+    run(args, env, "", None)
 }
 
 /// Run `dulynoted` with `stdin` written to it before it is closed.
 pub fn cli_stdin(args: &[&str], stdin: &str) -> Output {
-    run(args, &[], stdin)
+    run(args, &[], stdin, None)
 }
 
 /// `--db DB` followed by `args`.
@@ -64,10 +74,10 @@ pub fn on_db_env(db: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     cli_env(&borrowed, env)
 }
 
-/// Create an empty database. `--db` is created by `add`, `pair` and `serve`; `pair` leaves no
-/// note behind, so the store is empty at rev zero.
+/// Create an empty database, the way a person or the service does: `init` (or `serve`) is the
+/// only command that creates one.
 pub fn create_db(db: &Path) {
-    let output = on_db(db, &["pair", "seed"]);
+    let output = on_db(db, &["init"]);
     assert_eq!(
         output.code,
         0,
@@ -77,8 +87,17 @@ pub fn create_db(db: &Path) {
     );
 }
 
-/// Add one note and return its id, as `add` does.
+/// Hold the service's lock the way a running `serve` does, so `pair` sees a served store.
+pub fn serve_lock(db: &Path) -> dulynoted_store::ServeLock {
+    dulynoted_store::ServeLock::acquire(db).expect("take the serve lock")
+}
+
+/// Add one note and return its id, as `add` does. A test that has no database yet gets an
+/// empty one first: `add` itself never creates it.
 pub fn add(db: &Path, text: &str) -> String {
+    if !db.exists() {
+        create_db(db);
+    }
     let output = on_db(db, &["add", text]);
     assert_eq!(output.code, 0, "add failed: {}", output.stderr);
     id_from(&output.stdout)
@@ -108,7 +127,7 @@ pub fn open(db: &Path) -> dulynoted_store::Store {
     dulynoted_store::Store::open(db, None).expect("open the test database")
 }
 
-fn run(args: &[&str], env: &[(&str, &str)], stdin: &str) -> Output {
+fn run(args: &[&str], env: &[(&str, &str)], stdin: &str, cwd: Option<&Path>) -> Output {
     let mut command = Command::new(BIN);
     command.args(args);
     for key in SCRUBBED {
@@ -116,6 +135,9 @@ fn run(args: &[&str], env: &[(&str, &str)], stdin: &str) -> Output {
     }
     for (key, value) in env {
         command.env(key, value);
+    }
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
     }
     command
         .stdin(Stdio::piped())
@@ -153,12 +175,38 @@ impl TempDir {
         TempDir { path }
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn db(&self) -> PathBuf {
         self.path.join("notes.db")
     }
 
     pub fn join(&self, name: &str) -> PathBuf {
         self.path.join(name)
+    }
+
+    /// Every entry under the directory, recursively, as relative paths: a test that says
+    /// "nothing was created" has to look everywhere, not only at the expected name.
+    pub fn entries(&self) -> Vec<PathBuf> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if let Ok(relative) = path.strip_prefix(root) {
+                    out.push(relative.to_path_buf());
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&self.path, &self.path, &mut found);
+        found.sort();
+        found
     }
 }
 

@@ -125,6 +125,15 @@ impl Store {
         self.max_notes = limit;
     }
 
+    /// Test hook: how many pairing codes are pending. `pair` must leave none behind in a
+    /// database no service is serving.
+    #[doc(hidden)]
+    pub fn pairing_rows(&self) -> Result<i64, Error> {
+        Ok(self
+            .conn
+            .query_row("SELECT count(*) FROM pairings", [], |row| row.get(0))?)
+    }
+
     pub fn node(&self) -> &str {
         &self.node
     }
@@ -159,9 +168,32 @@ impl Store {
 
 /// Open a connection to `path` and finish its first-run state.
 fn connect(path: &Path, node: Option<&str>) -> Result<Store, Error> {
+    check_owner(path)?;
     let conn = Connection::open(path)?;
     configure(&conn, true)?;
     finish(conn, node)
+}
+
+/// Refuse a database another user owns.
+///
+/// Why: the person running the command may read the file but not write WAL beside it as its
+/// owner, so `sudo dulynoted add ...` would either fail halfway or leave root-owned sidecars
+/// in the service's directory. The effective uid comes from `/proc/self`, which needs no libc
+/// and no unsafe; elsewhere this check is skipped.
+#[cfg(target_os = "linux")]
+fn check_owner(path: &Path) -> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+    let me = fs::metadata("/proc/self")?.uid();
+    let owner = fs::metadata(path)?.uid();
+    if owner != me {
+        return Err(Error::OtherOwner { uid: owner });
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_owner(_path: &Path) -> Result<(), Error> {
+    Ok(())
 }
 
 /// The file holds transcripts: it is for this user only, however it was copied around.

@@ -2,17 +2,14 @@
 //!
 //! Why hand-rolled: two subcommands worth of flags do not justify a dependency, and the parse
 //! errors are user-facing text this file writes itself (exit 2 is usage, see `main.rs`).
-//! The `--db` default is the same resolution order as the `dulynoted` binary
-//! (`$DULYNOTED_DB`, then `$XDG_DATA_HOME`, then `~/.local/share`) so the two
-//! processes open one file; the lookup is repeated in `lib.rs` instead of depending on
-//! that crate for a five-line function.
+//! `--db` is parsed into an `Option`: the path is resolved by `dulynoted_store::locate`
+//! once `main` runs, so this parser stays pure and this daemon and the `dulynoted` binary
+//! cannot disagree about which file one environment names.
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use iroh::EndpointId;
-
-use crate::default_db_path;
 
 /// What the process was asked to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +66,8 @@ impl Peer {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub command: Command,
-    pub db: PathBuf,
+    /// `--db`, resolved later by the same function the `dulynoted` binary uses.
+    pub db: Option<PathBuf>,
     /// Node name for a database that does not exist yet (the store refuses a name that
     /// disagrees with the stored one).
     pub node: Option<String>,
@@ -93,14 +91,15 @@ usage: dulynoted-sync <id|run|once> [--db PATH] [--node NAME]
                       [--discovery local|off] [--interval-secs N]
 
 commands:
-  id     print this machine's endpoint id (creates sync.key on first use)
+  id     print this machine's endpoint id (reads sync.key; the daemon creates it)
   run    answer the allowlisted peers and dial every peer each interval
   once   one round against every peer, then exit
 
 options:
-  --db PATH               database file (default: $DULYNOTED_DB, else
-                          $XDG_DATA_HOME/dulynoted/notes.db, else
-                          ~/.local/share/dulynoted/notes.db)
+  --db PATH               database file (default: the path this build was
+                          compiled with, else $XDG_DATA_HOME/dulynoted/notes.db,
+                          else ~/.local/share/dulynoted/notes.db); run and once
+                          open an existing database, they never create one
   --node NAME             node name for a database that does not exist yet
   --peer ENDPOINT[@HOST:PORT]
                           a machine allowed to sync (repeatable); with no
@@ -171,7 +170,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
 
     Ok(Parsed::Run(Config {
         command,
-        db: db.unwrap_or_else(default_db_path),
+        db,
         node,
         peers,
         bind: bind.unwrap_or(DEFAULT_BIND),

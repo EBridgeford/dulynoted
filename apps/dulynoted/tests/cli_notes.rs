@@ -15,6 +15,7 @@ fn note_id_from(stdout: &str) -> String {
 fn add_show_and_list_in_text_and_json() {
     let dir = TempDir::new("notes");
     let db = dir.db();
+    create_db(&db);
 
     let created = on_db(&db, &["add", "buy", "milk"]);
     assert_eq!(created.code, 0, "{}", created.stderr);
@@ -69,6 +70,7 @@ fn add_show_and_list_in_text_and_json() {
 fn add_with_an_id_edits_and_reports_each_outcome() {
     let dir = TempDir::new("notes-id");
     let db = dir.db();
+    create_db(&db);
 
     let first = on_db(&db, &["add", "--id", "mine", "typed", "text"]);
     assert_eq!(first.code, 0, "{}", first.stderr);
@@ -93,6 +95,7 @@ fn add_with_an_id_edits_and_reports_each_outcome() {
 fn stdin_text_becomes_the_note() {
     let dir = TempDir::new("notes-stdin");
     let db = dir.db();
+    create_db(&db);
 
     let plain = on_db_stdin(&db, &["add"], "first line\nsecond line\n");
     assert_eq!(plain.code, 0, "{}", plain.stderr);
@@ -118,6 +121,7 @@ fn stdin_text_becomes_the_note() {
 fn edit_replaces_text_reports_unchanged_and_creates_when_missing() {
     let dir = TempDir::new("notes-edit");
     let db = dir.db();
+    create_db(&db);
     let id = add(&db, "original");
 
     let edited = on_db(&db, &["edit", &id, "new", "words"]);
@@ -143,6 +147,7 @@ fn edit_replaces_text_reports_unchanged_and_creates_when_missing() {
 fn delete_reports_deleted_already_deleted_and_missing() {
     let dir = TempDir::new("notes-delete");
     let db = dir.db();
+    create_db(&db);
     let id = add(&db, "throwaway");
 
     let deleted = on_db(&db, &["delete", &id]);
@@ -167,6 +172,7 @@ fn delete_reports_deleted_already_deleted_and_missing() {
 fn handle_keeps_the_first_outcome_and_unhandle_undoes_it() {
     let dir = TempDir::new("notes-handle");
     let db = dir.db();
+    create_db(&db);
     let id = add(&db, "file the report");
 
     let handled = on_db(&db, &["handle", &id, "--outcome", "filed it"]);
@@ -214,6 +220,7 @@ fn handle_keeps_the_first_outcome_and_unhandle_undoes_it() {
 fn list_statuses_limits_and_order() {
     let dir = TempDir::new("notes-list");
     let db = dir.db();
+    create_db(&db);
     let one = add(&db, "one");
     let two = add(&db, "two");
     let three = add(&db, "three");
@@ -262,6 +269,7 @@ fn list_statuses_limits_and_order() {
 fn stats_in_text_and_json() {
     let dir = TempDir::new("notes-stats");
     let db = dir.db();
+    create_db(&db);
     let first = add(&db, "first");
     let second = add(&db, "second");
     assert_eq!(on_db(&db, &["handle", &first]).code, 0);
@@ -295,6 +303,7 @@ fn stats_in_text_and_json() {
 fn add_generates_distinct_time_ordered_ids() {
     let dir = TempDir::new("notes-ids");
     let db = dir.db();
+    create_db(&db);
     let first = add(&db, "first note");
     let second = add(&db, "second note");
     assert_ne!(first, second);

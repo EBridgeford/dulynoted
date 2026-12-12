@@ -13,9 +13,8 @@
 mod tools;
 
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
 
-use dulynoted_store::{Error, Store};
+use dulynoted_store::{Error, Location, Store};
 use serde_json::{Map, Value, json};
 
 /// Which tools the server offers.
@@ -84,7 +83,7 @@ pub trait Backend {
 /// The real backend: one SQLite connection per tool call, opened with the node name the
 /// server was started with (the database remembers its own once created).
 struct Disk {
-    db: PathBuf,
+    location: Location,
     node: Option<String>,
 }
 
@@ -94,17 +93,22 @@ impl Backend for Disk {
         call: &mut dyn FnMut(&mut Store) -> Result<Value, String>,
     ) -> Result<Value, String> {
         // The server never creates a database: the service owns it, and a missing one means
-        // the person pointed the client at the wrong path.
-        let mut store = match Store::open_existing(&self.db, self.node.as_deref()) {
+        // the person pointed the client at the wrong path. The sentence names the path and
+        // where it came from, so a client run in a stray environment says which store it
+        // would have used.
+        let mut store = match Store::open_existing(&self.location.path, self.node.as_deref()) {
             Ok(store) => store,
             Err(Error::Missing(_)) => {
                 return Err(format!(
                     "The notes database {} does not exist. Start the service (dulynoted serve) or pass the right --db path to dulynoted mcp.",
-                    self.db.display()
+                    self.location.describe()
                 ));
             }
             Err(error) => {
-                return Err(format!("The notes database could not be opened: {error}"));
+                return Err(format!(
+                    "The notes database {} could not be opened: {error}",
+                    self.location.describe()
+                ));
             }
         };
         call(&mut store)
@@ -112,12 +116,12 @@ impl Backend for Disk {
 }
 
 /// Serve MCP over stdin/stdout until the client closes the pipe.
-pub fn serve(db: &Path, node: Option<&str>, level: Level) -> Result<(), String> {
+pub fn serve(location: &Location, node: Option<&str>, level: Level) -> Result<(), String> {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut stdout = io::stdout();
     let mut backend = Disk {
-        db: db.to_path_buf(),
+        location: location.clone(),
         node: node.map(str::to_owned),
     };
     let mut buffer = Vec::new();

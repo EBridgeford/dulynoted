@@ -1,11 +1,10 @@
 //! `pair`: one short-lived code, plus the link and QR code that carry it to a phone.
 use std::io::IsTerminal;
-use std::path::Path;
 use std::process::ExitCode;
 
-use dulynoted_store::{Error as StoreError, valid_name};
+use dulynoted_store::{Error as StoreError, Location, valid_name};
 
-use super::{Command, emit, fail, open};
+use super::{Command, emit, fail, open_existing};
 use crate::{now_ms, qr};
 
 /// A code is good for ten minutes by default: long enough to find the phone, short enough that
@@ -105,31 +104,29 @@ fn ttl(value: &str) -> Result<i64, String> {
 }
 
 pub(crate) fn run(
-    db: &Path,
+    location: &Location,
     node: Option<&str>,
     name: &str,
     url: Option<String>,
     ttl_minutes: i64,
 ) -> ExitCode {
-    // The link a phone opens: --url first, then the environment. The environment is read here
-    // because parse stays pure.
-    let url = match url {
-        Some(url) => Some(url),
-        None => match std::env::var("DULYNOTED_URL")
-            .ok()
-            .filter(|value| !value.is_empty())
-        {
-            Some(value) => match check_url("DULYNOTED_URL", &value) {
-                Ok(url) => Some(url),
-                Err(message) => return fail(&message),
-            },
-            None => None,
-        },
-    };
-    let mut store = match open(db, node) {
+    let mut store = match open_existing(location, node) {
         Ok(store) => store,
         Err(message) => return fail(&message),
     };
+    // A code is only worth making for a database a service is holding: one stored in a file
+    // nothing serves can never be redeemed, which is exactly how a pair looked successful and
+    // then answered 403. The probe takes the lock for an instant and lets go.
+    match dulynoted_store::served(&location.path) {
+        Ok(true) => {}
+        Ok(false) => {
+            return fail(&format!(
+                "{}: no dulynoted service is serving this database, so a pairing code stored here could never be redeemed; start the service, or pass --db with the database it uses",
+                location.describe()
+            ));
+        }
+        Err(error) => return fail(&format!("{}: {error}", location.describe())),
+    }
     let code = match store.pairing_create(name, ttl_minutes * 60_000, now_ms()) {
         Ok(code) => code,
         // A name that is already paired is the only check the store can still fail here: the
@@ -167,7 +164,7 @@ pub(crate) fn run(
         None => {
             out.push_str(&format!("code {code}\n"));
             out.push_str(
-                "no URL to put in a QR code; pass --url https://... (or set DULYNOTED_URL) to print a link and a QR code\n",
+                "no URL to put in a QR code; pass --url https://... to print a link and a QR code\n",
             );
         }
     }

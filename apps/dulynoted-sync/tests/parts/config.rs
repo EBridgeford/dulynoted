@@ -1,7 +1,7 @@
 //! The command line on its own: the defaults, peer parsing, the discovery policy and the
 //! usage errors. No socket is opened here.
+use dulynoted_sync::ALPN;
 use dulynoted_sync::config::{self, Command, Discovery, Parsed};
-use dulynoted_sync::{ALPN, default_db_path};
 
 /// A stable endpoint id from a seed: 64 hex characters, a valid public key, and obviously
 /// not any machine's own.
@@ -31,7 +31,9 @@ fn error(args: &[&str]) -> String {
 fn the_defaults_are_the_contract() {
     let config = run(&["run"]);
     assert_eq!(config.command, Command::Run);
-    assert_eq!(config.db, default_db_path());
+    // No --db means "resolve it later": the parser never consults the environment, and a
+    // plain build has no compiled-in path, so a daemon with neither refuses to guess.
+    assert_eq!(config.db, None);
     assert_eq!(config.bind.to_string(), "0.0.0.0:47810");
     assert_eq!(config.discovery, Discovery::Local);
     assert_eq!(config.interval_secs, 60);
@@ -62,7 +64,10 @@ fn every_flag_is_read() {
         &bare,
     ]);
     assert_eq!(config.command, Command::Once);
-    assert_eq!(config.db.to_string_lossy(), "/tmp/x.db");
+    assert_eq!(
+        config.db.as_deref(),
+        Some(std::path::Path::new("/tmp/x.db"))
+    );
     assert_eq!(config.node.as_deref(), Some("amd"));
     assert_eq!(config.bind.to_string(), "127.0.0.1:0");
     assert_eq!(config.discovery, Discovery::Off);

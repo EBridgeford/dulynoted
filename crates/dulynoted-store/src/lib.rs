@@ -18,18 +18,23 @@
 //! over one file, and WAL plus a 5 s busy timeout makes that safe without a daemon. There
 //! are no migrations and no schema version: [`Store::open`] creates the schema when it is
 //! missing, and a changed schema means recreating the database.
-mod devices;
 pub mod hlc;
+pub mod location;
+
+mod devices;
 mod notes;
 mod schema;
 mod secret;
+mod serve;
 mod sync;
 
 pub use devices::{Device, Paired, Seen};
 pub use hlc::Hlc;
+pub use location::{Location, Source, built_in_default, locate, resolve};
 pub use notes::merge_notes;
 pub use schema::Store;
 pub use secret::normalize_code;
+pub use serve::{LOCK_FILE, ServeLock, lock_path, served};
 
 /// Hard caps shared with the HTTP and CLI layers (bytes, not chars).
 pub const MAX_TEXT: usize = 65_536;
@@ -159,6 +164,12 @@ pub enum Error {
     NodeMismatch { stored: String, given: String },
     #[error("the database file does not exist (nothing was created)")]
     Missing(std::path::PathBuf),
+    #[error("no database: pass --db PATH")]
+    NoDatabase,
+    #[error("owned by another user (uid {uid}); run this as that user")]
+    OtherOwner { uid: u32 },
+    #[error("{path}: another dulynoted serve already has this database")]
+    ServeBusy { path: String },
     #[error("the store is full: it already holds {} note rows", MAX_NOTES)]
     Full,
 }

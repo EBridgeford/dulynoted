@@ -67,6 +67,22 @@ pub fn key_path(db: &Path) -> PathBuf {
     dir.join(KEY_FILE)
 }
 
+/// Read the key beside a database, without creating one.
+///
+/// Why refuse instead of minting: the key is this machine's network identity, and a command
+/// run in a stale environment (a path that has no key) must not invent a second one whose id
+/// no peer's allowlist authorizes. The daemon (`run`, `once`) creates it.
+pub fn load_key(path: &Path) -> Result<SecretKey, String> {
+    match fs::read(path) {
+        Ok(bytes) => key_from_bytes(path, &bytes),
+        Err(error) if error.kind() == ErrorKind::NotFound => Err(format!(
+            "{}: no sync key; the daemon (dulynoted-sync run) creates it beside the database",
+            path.display()
+        )),
+        Err(error) => Err(format!("read {}: {error}", path.display())),
+    }
+}
+
 /// Read the key, creating the state directory (0700) and the key file (0600) on first run.
 /// The bytes, not a serialized form: 32 secret bytes are exactly what `SecretKey::from_bytes`
 /// wants.
