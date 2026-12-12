@@ -33,6 +33,26 @@ The module is `nix/module.nix` (service and sync) and `nix/tunnel-module.nix` (t
 `dulynoted-tunnel` wrapper); `flake.nix` exports both as one `nixosModules.default` and pins the
 packages to this flake's build.
 
+### Which database am I using?
+
+Every dulynoted process resolves the file the same way: `--db PATH`, else the path compiled into
+the binary, else the per-user default. The module builds every binary on the machine with
+`/var/lib/dulynoted/notes.db` compiled in, so a shell, the units and the MCP server open that file
+and nothing in a session can point them elsewhere:
+
+```sh
+dulynoted stats             # … database /var/lib/dulynoted/notes.db
+                            #   source this build's default
+                            #   served yes
+dulynoted --version         # dulynoted 0.1.0 rev=<revision> db=/var/lib/dulynoted/notes.db
+dulynoted-sync --version    # dulynoted-sync 0.1.0 rev=<revision> db=/var/lib/dulynoted/notes.db
+```
+
+`db=per-user` instead means that binary carries no built-in path: it will use
+`$XDG_DATA_HOME/dulynoted/notes.db` or `~/.local/share/dulynoted/notes.db`, a different store from
+the one the units serve. `stats` adds `served yes|no` — a service is holding that file right now —
+and `dulynoted-sync id` reads the key beside the same resolved database.
+
 ## 1. Build and test from the repo
 
 ```sh
@@ -281,8 +301,9 @@ does not lock you out of the machine — the CLI and `dulynoted mcp` do not use 
   marks it handled (with an optional one-line outcome), **Delete** asks once, **All** shows handled
   and unhandled together. With no network it keeps working: the note goes into the queue, the
   status line says it is waiting, and it is sent when the connection comes back.
-- **The CLI** (with `--db` omitted it uses `$DULYNOTED_DB`, which the module sets to
-  `/var/lib/dulynoted/notes.db` for shells):
+- **The CLI** (with `--db` omitted it opens the database compiled into the binary, which the module
+  makes `/var/lib/dulynoted/notes.db` for every dulynoted on the machine; `dulynoted stats` says
+  which file, and `dulynoted init` creates an empty one somewhere else):
 
   ```sh
   dulynoted add "buy oat milk"                 # created n1a26bb58639-d904ea3c
@@ -328,16 +349,21 @@ to it through `opencode.settings`, next to `browse`, `crypt` and `whatsup` — n
 opencode.settings.mcp.servers.dulynoted = {
   type = "local";
   command = [
-    (lib.getExe' config.services.dulynoted.package "dulynoted")   # the NixOS config's package
-    "--db" "/var/lib/dulynoted/notes.db"   # the file the units and the shell open
-    "mcp"                                  # triage is the default
+    (lib.getExe' config.services.dulynoted.finalPackage "dulynoted")   # the one build the module runs
+    "mcp"                                                              # triage is the default
   ];
   cwd = config.home.homeDirectory;
   pool = true;
 };
 ```
 
-`lib.getExe'` names the package the service itself runs, so there is no store path to paste.
+`lib.getExe'` names a package, so there is no store path to paste, and `finalPackage` is the one
+build on the machine: the module's `package` with `/var/lib/dulynoted/notes.db` compiled in, the
+same build `environment.systemPackages` installs and both units execute. No `--db`, therefore, and
+no environment variable: the path is a property of the binary, and an argument here would be a
+second place that can drift from the units'. `services.dulynoted.package` would be the wrong name —
+that is the build before the path is put in.
+
 `mcp` alone is the `triage` level: `notes_list`, `notes_get`, `notes_changes`, `notes_stats`,
 `notes_mark_handled`, `notes_unhandle`. That is what an unattended agent should get, and the six
 tools are all [automation.md](automation.md) uses.
@@ -353,9 +379,10 @@ If you register `all` for an automation, deny the three write tools in the OpenC
 rules so an injected note cannot use them; [automation.md](automation.md) has the block that
 denies `dulynoted_notes_add`, `dulynoted_notes_edit` and `dulynoted_notes_delete`.
 
-`--db` is named in the command: it opens the same file as the units and the shell, whatever
-environment an MCP client starts it in. `services.dulynoted` also exports `DULYNOTED_DB` into
-the system environment, which is what a shell inherits.
+The command carries no `--db`, and that is the point: the binary opens the file the units serve
+whatever environment an MCP client starts it in, because the path is compiled in. Nothing in the
+system environment names the database, so an MCP client started from an old session cannot resolve
+a second store either.
 
 Then rebuild and check:
 
@@ -383,13 +410,15 @@ services.dulynoted.sync = {
 };
 ```
 
-`dulynoted-sync id` prints a machine's endpoint id (and creates `sync.key` on first use); run it on
-both and put each id in the other's `peers`. A peer may also carry an address
+`dulynoted-sync id` prints a machine's endpoint id, read from `sync.key` beside the database. It
+never creates that key: the daemon does, on its first start (`dulynoted-sync run`, which the unit
+runs; `dulynoted-sync once` does the same), and `id` exits 1 naming the key path when there is none
+yet. Put each machine's id in the other's `peers`; a peer may also carry an address
 (`<id>@192.168.1.20:47810`), which is what `--discovery off` needs.
 
 ```sh
 dulynoted-sync id                    # 64 hex characters, stable for this sync.key
-dulynoted-sync --version             # dulynoted-sync 0.1.0 rev=<build revision>
+dulynoted-sync --version             # dulynoted-sync 0.1.0 rev=<build revision> db=<path|per-user>
 dulynoted-sync run --db /var/lib/dulynoted/notes.db --node amd \
     --peer <other id>@192.168.1.20:47810 --bind 0.0.0.0:47810 --discovery local
 dulynoted-sync once --db /var/lib/dulynoted/notes.db --peer <other id>@192.168.1.20:47810 \
@@ -418,10 +447,23 @@ replicates can leave `tunnel.enable` off and run no HTTP service on the public i
 one on its own address.
 
 The MacBook: documented, **not verified**. There is no `launchd` unit and nothing was built for
-`aarch64-darwin`. From a shell, `dulynoted-sync run --db ~/Library/Application\ Support/dulynoted/notes.db --peer <amd's id> --bind 0.0.0.0:47810`
-needs the application firewall to allow incoming UDP for the binary (macOS asks on first run), and
-`mDNSResponder` already holds 5353 — the discovery crate shares it, which the crate is written for
-but which was never run on that machine.
+`aarch64-darwin`. A binary from this flake on macOS carries no built-in path, so every command
+there resolves the per-user default, `$XDG_DATA_HOME/dulynoted/notes.db` or
+`~/.local/share/dulynoted/notes.db` — there is no macOS-specific directory in the code. Create that
+one file and use it for every command on the machine:
+
+```sh
+dulynoted init                                                  # created ~/.local/share/dulynoted/notes.db
+dulynoted-sync run --peer <amd's id> --bind 0.0.0.0:47810       # creates sync.key beside it
+dulynoted-sync id                                               # this Mac's endpoint id
+```
+
+Pass the same `--db` to every command instead if the file should live somewhere else (for example
+`--db "$HOME/Library/Application Support/dulynoted/notes.db"`); what must not happen is two lists,
+one created by `init` with no flag and one by a command carrying a `--db`. `dulynoted stats` on the
+Mac says which file a command opened. The application firewall has to allow incoming UDP for the
+binary (macOS asks on first run), and `mDNSResponder` already holds 5353 — the discovery crate
+shares it, which the crate is written for but which was never run on that machine.
 
 ## 9. Updating
 
@@ -470,5 +512,9 @@ If only code changed, nothing on disk changes: pull, rebuild, done.
 | `mcp` tools are missing in OpenCode | `--tools` level in the command; `opencode mcp list`; a tool above the level is not listed and answers `-32602` |
 | the sync daemon cannot find `amd` | both units running, `--peer` on both sides, UDP 47810 allowed in, 5353 allowed in and out for `--discovery local`; a peer with no address is skipped with one line under `--discovery off` |
 | a note is missing on another machine | it syncs within `--interval-secs` (60 s) of being written; `dulynoted changes` on both shows whether the row ever existed; a deleted note is a tombstone and is expected to be absent from `list` |
-| `dulynoted: …: the database file does not exist (nothing was created)` | the command reads an existing store and `--db` (or `$DULYNOTED_DB`) points at a path that does not exist. Only `add`, `pair` and `serve` create a database; start the service or point `--db` at the real file |
+| `dulynoted: …: the database file does not exist (nothing was created)` | the command opens an existing store and the resolved path does not exist. Only `dulynoted serve` and `dulynoted init` create a database; `dulynoted stats` says which file the command resolved and why (the sentence names the path and its source), so start the service, or `dulynoted init` a store at that path, or pass the `--db` the units use |
+| `dulynoted: …: no dulynoted service is serving this database …` | `pair` refuses to store a code in a file nothing is holding, because no service would ever see it. `dulynoted stats` on the same path prints `served no`; start `dulynoted.service` (`systemctl status dulynoted`), or pass `--db` with the file the service uses |
+| `POST /api/pair` answers `403` right after pairing | the code was stored in a different database from the one the service serves. Compare `dulynoted stats` (the path, its source, `served`) with the `--db` in `systemctl cat dulynoted`, then make a new code against the served file; `dulynoted --version` says what each binary carries |
+| `dulynoted: …: another dulynoted serve already has this database` | a service (or a stray `serve`) already holds this file's `serve.lock`. Look for it with `systemctl status dulynoted` and `pgrep -a dulynoted`; stop the extra one rather than deleting `serve.lock` — the kernel drops the lock with the process, and the file is not a secret |
+| `dulynoted: …: owned by another user (uid N); run this as that user` | the database file belongs to another uid, usually because a command ran under `sudo` and would leave root-owned WAL files beside it. Run it as `services.dulynoted.user`; if root already wrote beside the store, check with `ls -l /var/lib/dulynoted` and fix the ownership |
 | `dulynoted: …: the database belongs to node "amd", not "other"` | the file was created with a different `--node`; use the name the module uses (`services.dulynoted.node`, the hostname by default), or recreate the database |

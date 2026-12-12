@@ -183,15 +183,24 @@ are not a defence against a process that can already reach the loopback port; th
 ## Data at rest
 
 - `notes.db` is created `0600` in a `0700` directory (`Store::open`), with SQLite's `-wal` and
-  `-shm` beside it in the same directory, same owner. The two dulynoted units run with
-  `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, no capabilities and `UMask=0077`,
-  and all three units (the tunnel too) add `LimitCORE=0`, `ProtectClock`, `ProtectHostname`,
-  `ProtectKernelLogs`, `RestrictSUIDSGID`, `RemoveIPC` and `KeyringMode=private`;
-  `dulynoted.service` alone adds
-  `ProtectProc=invisible` and `ProcSubset=pid`, and denies every address but loopback
-  (`IPAddressDeny = "any"; IPAddressAllow = "localhost"`). `LimitCORE=0` matters because a crash
-  would otherwise write note text, cookies and the credential being verified into
-  systemd-coredump, outside the `0600` database.
+  `-shm` beside it in the same directory, same owner. Only two commands create it — `dulynoted
+  serve` on its first start and `dulynoted init` — and every other command opens an existing file;
+  a file that does not exist is a refusal, not a new store. On Linux a command whose effective uid
+  does not own an existing database refuses it (`/proc/self` gives the uid without `unsafe`), so
+  `sudo dulynoted …` cannot leave root-owned `-wal` and `-shm` beside the service's store.
+- The two dulynoted units run with `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, no
+  capabilities and `UMask=0077`, and all three units (the tunnel too) add `LimitCORE=0`,
+  `ProtectClock`, `ProtectHostname`, `ProtectKernelLogs`, `RestrictSUIDSGID`, `RemoveIPC` and
+  `KeyringMode=private`; `dulynoted.service` alone adds `ProtectProc=invisible` and
+  `ProcSubset=pid`, and denies every address but loopback (`IPAddressDeny = "any"; IPAddressAllow =
+  "localhost"`). `LimitCORE=0` matters because a crash would otherwise write note text, cookies and
+  the credential being verified into systemd-coredump, outside the `0600` database.
+- `serve.lock` beside the database is an empty `0600` file whose meaning is the kernel's advisory
+  lock, held by the service for its lifetime and probed by `pair`. It is not a secret and not a
+  credential: it grants no access and its contents are never read. Nothing deletes it, because the
+  lock belongs to the open file — remove it while a service runs and a second `serve` would lock a
+  fresh file and start beside the first, which is why the kernel dropping the lock at exit, not the
+  file's existence, is what says whether a service is there.
 - What is inside: note text (a deleted note keeps a tombstone with empty text), device names and
   their hashes, pairing-code hashes with expiry, per-peer sync cursors, and the local `rev` counter.
 - **Nothing is encrypted at rest by the application.** Whatever protects the disk (`amd`'s own
@@ -307,6 +316,12 @@ the behaviour stands and the reason is given; "partly" means one part was fixed 
 "What remains". The reports held 0 critical, 3 high, 5 medium, 13 low and 10 info findings; none was
 left without a decision.
 
+One finding came from the deployed machine rather than from a review (D1 below): a shell whose
+session had never received the database path wrote pairing codes into a second store, and the
+service answered `403`, which is how it was noticed. That is the class the resolution rule, the
+compiled-in default, `serve.lock` and the served-store check exist to remove: the file a process
+uses is now a property of the binary plus an explicit `--db`, never of an inherited environment.
+
 | id | severity | finding | status |
 | --- | --- | --- | --- |
 | H1 | high | 64 idle sockets, unauthenticated, took the whole service down for as long as they were renewed | fixed in `f401369`: 256 connections overall, 16 per address once the PROXY header names it, 503 + `Retry-After: 5`, drops summarized; `tests/http_server.rs::one_address_cannot_take_every_connection` |
@@ -341,6 +356,7 @@ left without a decision.
 | B14 | info | intermediate `--db` directories are 0755 | accepted: only the last directory and the database are private; stated in What remains |
 | B15 | info | supply chain: tear is test-only, relay/DNS code is linked but unreachable | accepted: `tear-pbt` is a dev-dependency, iroh and its address lookup are exact pins, no flag re-enables a relay, the Nix store holds no secret |
 | B16 | info | read commands created a database on a mistyped `--db` and exited 0 | fixed in `c26ab93`: `open_existing` for reads and changes, a missing file is exit 1; `tests/cli_globals.rs::read_and_modify_commands_never_create_a_database`, `tests/mcp_binary.rs::a_missing_database_is_a_refusal_that_creates_nothing`, `crates/dulynoted-store/tests/open.rs::open_existing_refuses_a_missing_file_and_creates_nothing` |
+| D1 | high | in a session that had never received the database path (older than the last switch), `pair` silently created `~/.local/share/dulynoted/notes.db`, stored the code there, and the service, which serves `/var/lib/dulynoted/notes.db`, answered `403`; the shell and the service disagreed about the store and nothing said so. `dulynoted-sync id` in the same session would have minted a second machine identity beside it | fixed: one resolution rule (`--db`, else the path compiled into the binary, else the per-user default; no environment variable), only `serve` and `init` create a store, `pair` refuses a database no service holds, an existing store owned by another uid is refused, and `stats`/`--version` name the file, the source and whether it is served; `crates/dulynoted-store/tests/location.rs`, `tests/cli_globals.rs::the_environment_cannot_choose_the_database`, `tests/cli_serve.rs::pair_succeeds_on_a_served_store_and_the_code_redeems_over_http`, `nix/tests/vm.nix` |
 
 ## What remains
 
@@ -375,7 +391,8 @@ These are the residual risks after the fixes, in plain words.
   parser treats them as characters; a client that split on Unicode line boundaries would break.
 - **`SystemCallFilter` and `PrivateUsers` are not set.** They can only be validated by running
   iroh and mDNS inside the unit, which this project does not do from a build.
-- **Nothing was tested in the deployed shape.** No real tunnel, no real iPhone, no second machine
-  and no macOS. The three units were evaluated by `scripts/nix-check.sh` and
-  `scripts/tunnel-check.sh`, but they were never started under systemd, so whether the hardening
-  keys are accepted at runtime is unconfirmed.
+- **The deployed shape is only partly exercised.** `nix/tests/vm.nix` boots the module in a VM and
+  starts both units under real systemd, so the hardening keys, the unit environment, the
+  ownership check, the `serve.lock` and the CLI in an emptied environment are observed rather than
+  assumed. A real tunnel, a real iPhone, a second machine and macOS are still untested: the tunnel
+  unit is only evaluated by `scripts/tunnel-check.sh`.

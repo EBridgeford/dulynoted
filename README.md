@@ -49,7 +49,7 @@ root:
 | web | `scripts/web-test.sh` | the page's JS: examples, property tests, the tear model test, static checks |
 | e2e | `scripts/e2e.sh` | the real binaries over loopback: serve, pair, sync, MCP, revoke, PROXY header, replication, kill -9 |
 | browser | `scripts/browser-e2e.sh` | the real page in headless chromium against the real service |
-| nix | `scripts/nix-check.sh` | the flake's packages build, the NixOS module evaluates |
+| nix | `scripts/nix-check.sh` | the flake's packages build, the NixOS module evaluates, and the module runs in a VM under real systemd |
 | tunnel | `scripts/tunnel-check.sh` | the tunnel module, its seeded route and the wrapper, offline |
 
 `scripts/gate.sh --quick` runs only fmt, clippy, test and web. On `amd` every compile goes
@@ -63,21 +63,30 @@ From a fresh shell in a clone of the repository (`git clone https://github.com/E
 
 ```sh
 cargo build --locked --workspace
-mkdir -p /tmp/dulynoted-demo
-export DULYNOTED_DB=/tmp/dulynoted-demo/notes.db
-./target/debug/dulynoted serve          # prints the no-PROXY notice, then: dulynoted: serving on http://127.0.0.1:8788
+DB=/tmp/dulynoted-demo/notes.db
+./target/debug/dulynoted --db $DB serve   # creates the store, prints the no-PROXY notice,
+                                          # then: dulynoted: serving on http://127.0.0.1:8788
 ```
 
-In a second shell, with the same `DULYNOTED_DB`:
+`serve` is one of the two commands that create a database (`dulynoted init` is the other); every
+other command opens one that exists and says so when it does not. In a second shell:
 
 ```sh
+DB=/tmp/dulynoted-demo/notes.db
 curl -s http://127.0.0.1:8788/healthz           # ok
-./target/debug/dulynoted add "first note"       # created n1a26bb9fe81-3d797df5
-./target/debug/dulynoted list                   # id, created, origin, handled, text
-./target/debug/dulynoted handle <id> --outcome "done"
-./target/debug/dulynoted pair laptop --url http://127.0.0.1:8788
+./target/debug/dulynoted --db $DB stats         # database /tmp/dulynoted-demo/notes.db, source --db, served yes
+./target/debug/dulynoted --db $DB add "first note"   # created n1a26bb9fe81-3d797df5
+./target/debug/dulynoted --db $DB list               # id, created, origin, handled, text
+./target/debug/dulynoted --db $DB handle <id> --outcome "done"
+./target/debug/dulynoted --db $DB pair laptop --url http://127.0.0.1:8788
 # device laptop / expires in 10 minutes / link http://127.0.0.1:8788/#pair=XXXXX-XXXXX + QR code
 ```
+
+With no `--db`, a `cargo build` uses the per-user default, `$XDG_DATA_HOME/dulynoted/notes.db` or
+`~/.local/share/dulynoted/notes.db`, and `./target/debug/dulynoted init` creates the store there
+(`created <path>`). A packaged build may instead carry a default compiled in
+(`--version` says `db=<path>` rather than `db=per-user`), which is how a deployed machine makes the
+shell, the MCP server and the service agree on one file: `nix/module.nix` builds exactly that.
 
 Open that link in a browser on this machine: the page pairs itself, strips the fragment and says
 so. A phone only reaches the page over HTTPS, so its real setup is the tunnel address from

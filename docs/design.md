@@ -22,10 +22,29 @@ in a `0700` directory, created that way by `Store::open`.
 The HTTP service, the CLI and MCP open the file on demand; the service keeps a small pool. A
 second process writing is what the WAL and the busy timeout are for, not a design goal.
 
-Only `add`, `pair` and `serve` create a database. Every command that reads or changes an existing
-store (`list`, `show`, `edit`, `delete`, `handle`, `unhandle`, `changes`, `stats`,
-`device list`, `device revoke`) opens the file as it is and refuses a missing one with exit 1 and
-one line, `<path>: the database file does not exist (nothing was created)`.
+Only `dulynoted serve` and `dulynoted init` create a database. Every command that reads or changes
+an existing store (`list`, `show`, `edit`, `delete`, `handle`, `unhandle`, `changes`, `stats`,
+`device list`, `device revoke`, `pair`, `add`, `mcp`) opens the file as it is and refuses a missing
+one with exit 1 and one line that names the path and where it came from:
+`<path> (<source>): the database file does not exist (nothing was created); the service creates it,
+or run: dulynoted init`.
+
+Which file that is has exactly one answer, computed by one function
+(`crates/dulynoted-store/src/location.rs`) for both binaries: `--db PATH`, else the path compiled
+into the binary when it was built (a deployment's binaries carry the path
+`services.dulynoted.finalPackage` builds them with), else `$XDG_DATA_HOME/dulynoted/notes.db`,
+else `$HOME/.local/share/dulynoted/notes.db`, else an error. There is no environment variable for
+it, so a session started before a deploy cannot select a second store, and a build that carries a
+path ignores `HOME`, `XDG_DATA_HOME` and the working directory entirely. `dulynoted stats` reports
+the file, the source of that answer and whether a service is holding it; `--version` ends with
+`db=<path>` or `db=per-user`, which is what a binary was built with.
+
+`serve` holds an exclusive lock on `<db dir>/serve.lock` for its whole lifetime (`serve` uses the
+holder half, `pair` the probe), and a second service on the same file exits 1. `pair` probes that
+lock before it stores a code: a code in a database nothing serves could never be redeemed, so it
+refuses instead of writing one. On Linux a command whose effective uid does not own an existing
+database refuses to open it, so `sudo dulynoted ...` cannot leave root-owned WAL files beside the
+service's store.
 
 ## The data model
 
@@ -196,18 +215,22 @@ the page says so on screen. If the installed app is not paired, the pair panel t
 
 ## The CLI
 
-`dulynoted [--db PATH] [--node NAME] <command>`. The database is `--db`, else `$DULYNOTED_DB`,
-else `$XDG_DATA_HOME/dulynoted/notes.db`, else `~/.local/share/dulynoted/notes.db`. Exit codes: 0
-ok, 1 runtime error (one `dulynoted: <sentence>` line on stderr), 2 usage error (plus the usage
-text). No clap: `apps/dulynoted/src/cli.rs` parses by hand and is unit-tested as a pure function.
+`dulynoted [--db PATH] [--node NAME] <command>`. The database is resolved by the rule above:
+`--db`, else this build's compiled-in default, else the per-user default. `dulynoted init` creates
+an empty store at that path and prints `created <path>`; `dulynoted stats` says which file it is,
+where that answer came from (`--db`, this build's default, the per-user default) and whether a
+service is holding it; `--version` ends with `db=<path>` or `db=per-user`. Exit codes: 0 ok, 1
+runtime error (one `dulynoted: <sentence>` line on stderr), 2 usage error (plus the usage text). No
+clap: `apps/dulynoted/src/cli.rs` parses by hand and is unit-tested as a pure function.
 
 Output is one line per write (`created <id>`, `edited <id>`, `handle` → `handled <id>`, …) so a
 shell can take the id off the end. `pair cli` and `pair mcp` are a usage error: those two names
 mark writes made on this machine, so the store reserves them for itself. `list` prints one
 labelled block per note; `--json` prints the store's note objects. `changes` prints `rev`, id, created time, origin, state and the text, then
 the new `cursor <store id>-<rev>`. `pair` prints the device, the expiry, the link and its QR code
-in the terminal (half-block characters), then the code itself. `--version` prints
-`dulynoted <version> rev=<build revision>`.
+in the terminal (half-block characters), then the code itself; the URL in the link is `--url` and
+nothing else, so the tunnel address is passed in (`--url "$(dulynoted-tunnel url)"`) and no inherited
+variable can put a dead link in front of a phone.
 
 ## MCP
 
@@ -285,7 +308,11 @@ traffic this daemon produces is what the local network carries.
 - **The script gates** — `scripts/e2e.sh` runs the real binaries over loopback (serve, pair,
   sync, MCP, revoke, PROXY header, replication, kill -9) and `scripts/browser-e2e.sh` drives the
   real page in headless chromium against the real service. `scripts/gate.sh` runs every stage and
-  `--quick` runs fmt, clippy, test and web.
+  `--quick` runs fmt, clippy, test and web. `scripts/nix-check.sh` builds both packages, evaluates
+  the module and boots it in a NixOS VM under real systemd: both units, a shell run as the service's
+  user through `env -i`, `stats` with no `--db`, a pairing code redeemed over loopback with a
+  decoying `HOME`/`XDG_DATA_HOME` in the environment, a second `serve` refused, root refused the
+  store and a stopped service making `pair` refuse.
 - **Why not tear's browser host** — it needs Playwright's `chrome-headless-shell` plus sixteen
   NixOS library directories on `LD_LIBRARY_PATH`, and a system test cannot contain the real Rust
   server as a node (tear's systems are TypeScript with no raw TCP peers). So the real page is
